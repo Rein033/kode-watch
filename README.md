@@ -42,15 +42,21 @@ A custom 3D-printed case, modelled in CadQuery. The screen and board form the to
 
 ## Features
 
-- Watch faces, timer, alarm and a step counter
+- Watch faces, a Clock app (alarm, timer, stopwatch) and a step counter
+- A virtual pet and a mascot gallery (Kody or Hammie)
 - iPhone notifications over Bluetooth (ANCS): open, read and delete them on the watch
 - Music control (Home Assistant media players, Apple Media Service over Bluetooth)
 - Calendar for the coming 7 days
 - Find my iPhone: makes your phone ring through Home Assistant
 - Sleep tracking (motion in 5-minute buckets) and a 24-hour battery graph
 - Smart home rooms (lights) through Home Assistant
-- File browser and a small app store
+- File browser and a small app store (apps live on the microSD card)
 - Wi-Fi manager: saves up to 8 networks and switches to the strongest known one
+- Find Hub (Google) and Find My (Apple, OpenHaystack) tracker beacon. Keys are set at runtime, never compiled in
+- BIOS helper: the watch becomes a USB keyboard and plays key scripts (`/data/bios/*.txt`), for example to change BIOS settings on thin clients
+- Kode Dot mode: the watch answers Kode's phone and desktop app as if it were a Kode Dot
+- Dot Desktop: a small desktop in a browser, served by the watch over Wi-Fi
+- Screenshot: hold the top button and press the bottom one; the hub saves it to Home Assistant
 
 ## How it works
 
@@ -68,6 +74,10 @@ The **Kode Dot is the watch's hub**: the watch pairs with a Kode Dot and keeps a
 
 > **Status:** the Kode Dot hub app is in development. Until it is ready, `hub/server.py` (Python) does the same job on any server and speaks the same protocol.
 
+## Version
+
+This repository holds **Kode Watch OS 0.42.0**. The version is `KW_VERSION` in `firmware/main/os.c` and is shown under Settings > About.
+
 ## Updates and rollback
 
 Each new firmware version is marked good only once it reaches the hub. If it doesn't reach the hub within 3 minutes, the watch restarts and boots the previous version again (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`).
@@ -81,6 +91,10 @@ cd firmware
 idf.py set-target esp32s3
 idf.py build flash monitor
 ```
+
+`sdkconfig.defaults` holds every setting the watch needs (32 MB flash, PSRAM, Bluetooth, rollback, TLS in PSRAM). Don't commit your own `sdkconfig`. `idf.py flash` writes the bootloader, the partition table (`partitions.csv`) and the OS to the `factory` slot. Later versions can go over the air through the hub.
+
+The mascot animations are not in this repository. `tools/kodyframes.py <KodeOS checkout> kody.bin` renders them from kodeOS's Lottie scenes (needs rlottie). Send the file with the hub's "Kody" button, or flash it to the `kody` partition at `0x1800000`. Without it, the watch face shows no mascot.
 
 ### Configuration over USB serial
 
@@ -112,7 +126,13 @@ The hub expects a reverse proxy that does the login and sets a `Remote-User` hea
 ## Repository layout
 
 ```
-firmware/   ESP-IDF project (main/ = OS + apps, components/ = NimBLE helper)
+firmware/   ESP-IDF project
+  main/                   the OS and its apps
+  components/nimble_peer  Bluetooth GATT client helper (from ESP-IDF)
+  components/kfind        Find Hub / Find My beacon maths (micro-ecc, BSD-2-Clause)
+  components/ddesk        Dot Desktop
+  bootloader_components/  kboot: starts store apps from the apps region
+  tools/                  font/icon and mascot frame builders
 hub/        Python/aiohttp hub (stand-in for the Kode Dot hub), OTA page, screenshot tool
 docs/img/   screenshots and case renders
 ```

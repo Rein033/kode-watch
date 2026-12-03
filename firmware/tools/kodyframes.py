@@ -13,6 +13,7 @@ Blob:  "KODZ" u16 nscenes, then per scene: name[16] u16 nframes u16 fps u32 firs
        nruns 0xFFFF: the row is as in the frame before (the first frame of a scene has every row).
        Each frame is stored as one zlib stream (the ROM's tinfl inflates it on the watch).
 Frame size is 410 x 334, drawn at the face's scene box.
+--hammie DIR adds Hammie (the Dot's first mascot) as one more world named "hammie".
 """
 import argparse
 import re
@@ -29,12 +30,22 @@ W, H = 410, 334
 ROLES = ["{loop}", "{w}_lee_aviso", "{w}_enchufado", "{w}_te_mira", "{w}_mira_hora", "despierta_{w}"]
 
 
+HAMMIE = ["idle", "notice", "charge", "look", "hour", "wake"]   # Hammie's roles, same order
+
+
 def world_scenes(w):
+    if w == "hammie":
+        return ["hammie_" + r for r in HAMMIE]
     loop = "reloj" if w == "reloj" else f"escena_{w}"
     return [r.format(w=w, loop=loop) for r in ROLES]
 
 
+HAMMIE_DIR = None
+
+
 def lottie_json(kos: Path, name: str) -> str:
+    if name.startswith("hammie_"):
+        return (HAMMIE_DIR / f"{name}.json").read_text()
     js = kos / f"sdk/components/kui/kody/assets/kody_{name}.json"
     if js.exists():
         return js.read_text()
@@ -80,11 +91,32 @@ def main():
     ap.add_argument("--png", type=Path)
     ap.add_argument("--fps", type=int, default=15)
     ap.add_argument("--worlds", default="reloj")
+    ap.add_argument("--hammie", type=Path, help="dir with Hammie's six roles (Lottie files, or one PNG folder per role): adds world 'hammie'")
     a = ap.parse_args()
+    global HAMMIE_DIR
+    worlds = a.worlds.split(",")
+    if a.hammie:
+        HAMMIE_DIR = a.hammie
+        worlds.append("hammie")
 
     frames, table = [], []
-    order = [(w, n) for w in a.worlds.split(",") for n in world_scenes(w)]
+    order = [(w, n) for w in worlds for n in world_scenes(w)]
     for wi, (world, name) in enumerate(order):
+        png_dir = HAMMIE_DIR / name[len("hammie_"):] if (HAMMIE_DIR and name.startswith("hammie_")) else None
+        if png_dir is not None and png_dir.is_dir():
+            # Hammie in his original drawing: frames rendered elsewhere (hammie/orig/hamwarp.py), 410 x 334 at a.fps
+            first = len(frames)
+            prev = None
+            for f in sorted(png_dir.glob("*.png")):
+                bg = Image.open(f).convert("RGB")
+                raw = encode(bg, prev)
+                assert len(raw) <= H * (2 + 4 * 64) + 64 * 1024, f"{f}: {len(raw)} bytes > RAW_CAP"
+                frames.append(zlib.compress(raw, 9))
+                prev = bg.load()
+            label = world if (wi % 6) == 0 else name
+            table.append((label, len(frames) - first, a.fps, first))
+            print(f"{name}: {len(frames) - first} png frames at {a.fps}")
+            continue
         anim = LottieAnimation.from_data(lottie_json(a.kos, name))
         total = anim.lottie_animation_get_totalframe()
         src_fps = anim.lottie_animation_get_framerate()
@@ -95,7 +127,9 @@ def main():
             im = anim.render_pillow_frame(frame_num=f, width=W, height=H)
             bg = Image.new("RGB", (W, H), (0, 0, 0))
             bg.paste(im, mask=im.split()[3])
-            frames.append(zlib.compress(encode(bg, prev), 9))
+            raw = encode(bg, prev)
+            assert len(raw) <= H * (2 + 4 * 64) + 64 * 1024, f"{name} frame {f}: {len(raw)} bytes > RAW_CAP"
+            frames.append(zlib.compress(raw, 9))
             prev = bg.load()
             if a.png and f == 0:
                 a.png.mkdir(parents=True, exist_ok=True)

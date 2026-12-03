@@ -676,6 +676,72 @@ async def watch_page(request):
     return web.FileResponse(STATIC / "watch.html")
 
 
+# ---- Dot Desktop on the watch, seen from anywhere ----
+# The watch sends the desktop's stream messages over its /ws-dev link as binary "DDK1" + message;
+# browsers at /desk (behind the login) get them as they come and send mouse and keys back as
+# "desk <line>". "desk new" asks the watch for the size and a whole frame, "desk none" stops it.
+desk_viewers = {}   # user -> set of viewer WebSockets
+DESK_INPUT = re.compile(r"m \d{1,4} \d{1,4} [01]|w -?\d{1,2}|k [\x20-\x7e]{1,15}")
+
+
+def desk_watch(user):
+    w = hub.get(user, {}).get("watch")
+    return w if isinstance(w, DevicePeer) and not w.closed else None
+
+
+async def desk_forward(user, data):
+    vs = desk_viewers.get(user)
+    if not vs:
+        return
+    for v in list(vs):
+        try:
+            if data[:1] == b"{":
+                await v.send_str(data.decode("ascii", "replace"))
+            else:
+                await v.send_bytes(data)
+        except Exception:  # noqa: BLE001 - a viewer that went away
+            vs.discard(v)
+
+
+async def desk_page(request):
+    if not request.headers.get("Remote-User"):
+        return web.Response(status=401)
+    return web.FileResponse(STATIC / "desk.html")
+
+
+async def desk_ws(request):
+    user = request.headers.get("Remote-User", "")
+    if not user:
+        return web.Response(status=401)
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 16, compress=False)
+    await ws.prepare(request)
+    vs = desk_viewers.setdefault(user, set())
+    vs.add(ws)
+    w = desk_watch(user)
+    if w:
+        w.send_line("n desk new")
+    else:
+        await ws.send_str(json.dumps({"note": "the watch is not connected"}))
+    log.info("desk viewer %s (%d)", user, len(vs))
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                t = msg.data.strip()
+                if DESK_INPUT.fullmatch(t):
+                    w = desk_watch(user)
+                    if w:
+                        w.send_line("n desk " + t)
+            elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                break
+    finally:
+        vs.discard(ws)
+        if not vs:
+            w = desk_watch(user)
+            if w:
+                w.send_line("n desk none")
+    return ws
+
+
 async def docs_page(request):
     return web.FileResponse(STATIC / "docs.html")
 
@@ -794,10 +860,23 @@ class DevicePeer:
         text = text.strip().replace("\n", " ")[:500]
         if not text or text.startswith("hub "):
             return
+        if text == "desk up":
+            if desk_viewers.get(self.user):
+                self.send_line("n desk new")
+            return
         if not text.startswith("st "):
             log.info("device %s: %s", self.user, text[:60])
         if text.startswith("sd "):
             watch_state.setdefault(self.user, {})["sd"] = text[3:][:60]
+            return
+        if text.startswith("findmy "):
+            watch_state.setdefault(self.user, {})["findmy"] = text[7:][:200]
+            log.info("device %s: %s", self.user, text[:200])
+            return
+        if text.startswith("findhub "):
+            # The Find Hub beacon's answer (kode-findhub): never carries a key.
+            watch_state.setdefault(self.user, {})["findhub"] = text[8:][:300]
+            log.info("device %s: %s", self.user, text[:300])
             return
         if text.startswith("fs "):
             fs_feed(self.user, text)
@@ -1168,6 +1247,15 @@ const j=await r.json().catch(()=>({}));m.textContent=r.ok?"Paired. The watch con
 c.onkeydown=e=>{if(e.key==="Enter")document.getElementById("b").click();};</script></body></html>"""
 
 
+HORLOGE_PAGE = pathlib.Path(__file__).with_name("horloge.html")   # every watch page in one, behind the login
+
+
+async def horloge_page(request):
+    if not request.headers.get("Remote-User"):
+        return web.Response(status=401, text="login needed")
+    return web.Response(text=HORLOGE_PAGE.read_text(), content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
 async def pair_page(request):
     if not request.headers.get("Remote-User"):
         return web.Response(status=401, text="login needed")
@@ -1195,6 +1283,7 @@ async def api_pair(request):
 # while it updates. /update (behind the login) lists the OS images in
 # static/flash and sends the chosen one: "ota <https url>".
 FLASH_DIR = pathlib.Path(__file__).with_name("static") / "flash"
+KODY_BLOB = "kody-4.bin"   # 4 Kody worlds + Hammie in his original drawing (2026-11-23); kody-3 = vector Hammie, kody-2 = Kody only
 OTA_BASE = home_cfg("public_url", "https://hub.example.com").rstrip("/") + "/static/flash/"
 watch_state = {}      # user -> {"ver", "slot", "ota"}
 watch_log = {}        # user -> deque of the console lines the watch sends ("log ...")
@@ -1340,6 +1429,84 @@ async def api_fs(request):
             fs_jobs.pop(user, None)
 
 
+SNAP_DIR = home_cfg("snap_folder", "kode_watch")   # HA Media > My media > <this>
+
+
+def kws_png(d):
+    """KWS1/KWS2 runs (count u16, rgb565 u16) -> PNG bytes."""
+    w, h = struct.unpack_from("<HH", d, 4)
+    runs = np.frombuffer(d[8:8 + (len(d) - 8) // 4 * 4], dtype="<u2").reshape(-1, 2)
+    px = np.repeat(runs[:, 1], runs[:, 0].astype(np.int64))[:w * h]
+    if px.size < w * h:
+        px = np.concatenate([px, np.zeros(w * h - px.size, dtype=px.dtype)])
+    px = px.astype(np.uint32)
+    rgb = np.stack([(px >> 11) << 3, ((px >> 5) & 63) << 2, (px & 31) << 3], axis=-1).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(rgb.reshape(h, w, 3), "RGB").save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+async def ha_upload_media(folder, name, data, ctype):
+    """Put a file in HA's local media (media-source://media_source/local/<folder>)."""
+    url, _ = home_rooms()
+    try:
+        tok = HA_TOKEN.read_text().strip()
+    except OSError:
+        return None
+    import aiohttp
+    fd = aiohttp.FormData()
+    fd.add_field("media_content_id", "media-source://media_source/local/" + folder)
+    fd.add_field("file", data, filename=name, content_type=ctype)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as cs:
+            async with cs.post(url + "/api/media_source/local_source/upload", data=fd,
+                               headers={"Authorization": "Bearer " + tok}) as r:
+                if r.status >= 300:
+                    log.warning("home assistant upload %s: HTTP %s %s", name, r.status, (await r.text())[:200])
+                    return None
+                return (await r.json()).get("media_content_id")
+    except Exception as e:  # noqa: BLE001
+        log.warning("home assistant upload %s: %s", name, e)
+        return None
+
+
+async def snap_save(peer, data):
+    """BOOT+Power on the watch: save the full-size frame in Home Assistant's media folder."""
+    try:
+        png = await asyncio.get_running_loop().run_in_executor(None, kws_png, data)
+    except Exception as e:  # noqa: BLE001
+        log.warning("screenshot: bad frame (%s)", e)
+        peer.send_line("n snapfail")
+        return
+    name = "watch-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".png"
+    st = watch_state.setdefault(peer.user, {})
+    st["snap_png"] = png
+    st["snap_name"] = name
+    st["snap_n"] = st.get("snap_n", 0) + 1
+    mid = await ha_upload_media(SNAP_DIR, name, png, "image/png")
+    log.info("screenshot %s (%d bytes) -> %s", name, len(png), mid)
+    peer.send_line("n snapok " + name if mid else "n snapfail")
+
+
+async def api_snap(request):
+    """Button on /watch: the real watch takes a full-size screenshot (also saved in HA); answer the PNG."""
+    user = request.headers.get("Remote-User", "")
+    if not user:
+        return web.Response(status=401)
+    w = hub.get(user, {}).get("watch")
+    if not (isinstance(w, DevicePeer) and not w.closed):
+        return web.json_response({"error": "het horloge is niet verbonden"}, status=409)
+    st = watch_state.setdefault(user, {})
+    n0 = st.get("snap_n", 0)
+    w.send_line("n snap")
+    for _ in range(100):
+        await asyncio.sleep(0.2)
+        if st.get("snap_n", 0) != n0:
+            return web.Response(body=st["snap_png"], content_type="image/png",
+                                headers={"Cache-Control": "no-store", "X-Snap-Name": st["snap_name"]})
+    return web.json_response({"error": "geen screenshot binnen 20 s"}, status=504)
+
+
 async def api_shot(request):
     """The watch's screen as it streams it (KWS1 runs); asking for it keeps the stream going."""
     user = request.headers.get("Remote-User", "")
@@ -1378,7 +1545,7 @@ async def api_update(request):
         except (OSError, ValueError):
             pass
         return web.json_response({"online": online, "images": os_images(), "catalog": cat,
-                                  **{k: v for k, v in st.items() if k not in ("shot", "shot_n")}})
+                                  **{k: v for k, v in st.items() if k not in ("shot", "shot_n", "snap_png")}})
     try:
         body = await request.json()
         f = str(body.get("file", ""))
@@ -1389,6 +1556,8 @@ async def api_update(request):
         "alarm": ["timer reset", "timer add -297", "timer toggle"],   # rings in 3 s
         "find": ["find"],
         "wake": ["alarm ring"],
+        "mlib_kody": ["mlib sync kody"],
+        "mlib_hammie": ["mlib sync hammie"],
         "notifs": ["go 1"],
         "face": ["go 0"],
     }
@@ -1417,10 +1586,28 @@ async def api_update(request):
             line = f"rswipe {n('x0', 0, 409)} {n('y0', 0, 501)} {n('x1', 0, 409)} {n('y1', 0, 501)}"
         elif ctl in ("top", "bot"):
             line = "rbtn " + ctl
+        elif ctl == "snap":
+            line = "snap"   # same as BOOT+Power: screenshot to Home Assistant
         elif ctl == "os" and re.fullmatch(r"[A-Za-z][A-Za-z -]{0,19}", str(body.get("name", ""))):
             line = "os open " + body["name"]
         elif ctl == "open" and re.fullmatch(r"[a-z0-9_]{1,23}", str(body.get("id", ""))):
             line = "app open " + body["id"]
+        elif ctl == "findmy":
+            # kode-findhub: Apple Find My (OpenHaystack) public key, status or off.
+            arg = str(body.get("arg", "info"))
+            if not re.fullmatch(r"info|off|key [0-9a-f]{56}", arg):
+                return web.json_response({"error": "bad findmy arg"}, status=400)
+            w.send_line("n findmy " + arg)
+            log.info("findmy %s sent to %s", arg.split()[0], user)
+            return web.json_response({"ok": True})
+        elif ctl == "findhub":
+            # kode-findhub: status, off, or set a key (the key is not logged).
+            arg = str(body.get("arg", "info"))
+            if not re.fullmatch(r"info|off|key [0-9a-f]{40}( noutp)?|eik [0-9a-f]{64} \d{9,10}( noutp)?", arg):
+                return web.json_response({"error": "bad findhub arg"}, status=400)
+            w.send_line("n findhub " + arg)
+            log.info("findhub %s sent to %s", arg.split()[0], user)
+            return web.json_response({"ok": True})
         elif ctl in ("remove", "get") and re.fullmatch(r"[a-z0-9_]{1,23}", str(body.get("id", ""))):
             line = "app " + ctl + " " + body["id"]
         else:
@@ -1431,9 +1618,9 @@ async def api_update(request):
     if body.get("kody"):
         if not online:
             return web.json_response({"error": "the watch is not connected"}, status=409)
-        kb = FLASH_DIR / "kody-2.bin"
+        kb = FLASH_DIR / KODY_BLOB
         sha = hashlib.sha256(kb.read_bytes()).hexdigest()
-        w.send_line(f"n kody {OTA_BASE}kody-2.bin {sha}")
+        w.send_line(f"n kody {OTA_BASE}{KODY_BLOB} {sha}")
         st["ota"] = "kody sent"
         watch_state[user] = st
         log.info("update: Kody worlds sent to %s", user)
@@ -1466,7 +1653,7 @@ async def ws_dev(request):
     dev = load_devices().get(key) if key else None
     if not dev:
         return web.json_response({"error": "onbekend apparaat"}, status=403)
-    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 18, compress=False)
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1 << 20, compress=False)
     await ws.prepare(request)
     peer = DevicePeer(ws, dev["user"], dev.get("role", "watch"))
     peer.join()
@@ -1502,6 +1689,10 @@ async def ws_dev(request):
                 if j is not None and len(j["data"]) < FS_MAX:
                     j["data"] += msg.data[4:]
                     j["ev"].set()
+            elif msg.type == WSMsgType.BINARY and msg.data[:4] == b"DDK1":
+                await desk_forward(peer.user, msg.data[4:])
+            elif msg.type == WSMsgType.BINARY and msg.data[:4] == b"KWS2":
+                asyncio.create_task(snap_save(peer, bytes(msg.data)))
             elif msg.type == WSMsgType.BINARY and msg.data[:4] == b"KWS1":
                 st = watch_state.setdefault(peer.user, {})
                 st["shot"] = bytes(msg.data)
@@ -1570,6 +1761,8 @@ def make_app():
     app.router.add_get("/", index)
     app.router.add_get("/api/status", status)
     app.router.add_get("/watch", watch_page)
+    app.router.add_get("/desk", desk_page)
+    app.router.add_get("/desk-ws", desk_ws)
     app.router.add_get("/docs", docs_page)
     app.router.add_get("/watch-docs", watch_docs_page)
     app.router.add_post("/api/notify", api_notify)
@@ -1577,10 +1770,12 @@ def make_app():
     app.router.add_get("/ws-dev", ws_dev)
     app.router.add_get("/api/devkey", api_devkey)
     app.router.add_get("/pair", pair_page)
+    app.router.add_get("/horloge", horloge_page)
     app.router.add_get("/update", update_page)
     app.router.add_get("/api/update", api_update)
     app.router.add_post("/api/update", api_update)
     app.router.add_get("/api/shot", api_shot)
+    app.router.add_post("/api/snap", api_snap)
     app.router.add_get("/api/log", api_log)
     app.router.add_get("/api/fs", api_fs)
     app.router.add_post("/api/fs", api_fs)

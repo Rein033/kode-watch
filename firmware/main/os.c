@@ -33,6 +33,7 @@
 #include "kfont.h"
 #include "kk.h"
 #include "kody.h"
+#include "mlib.h"
 #include "storage.h"
 #include "net.h"
 #include "wifi_ui.h"
@@ -43,6 +44,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "apps.h"
+#include "ddesk.h"
 #include "sound.h"
 #include "imu.h"
 #include "ble.h"
@@ -53,8 +55,10 @@
 #include "esp_system.h"
 #include "esp_pm.h"
 #include "sdkconfig.h"
+#include "bios.h"
+#include "hidkb.h"
 
-#define KW_VERSION "0.30.3"
+#define KW_VERSION "0.42.0"
 
 #define CX (KK_W / 2)
 #define NMAX 8
@@ -80,6 +84,11 @@ static void sl_tick(uint32_t now);
 static void bt_tick(uint32_t now);
 static void alarm_tick(uint32_t now);
 static bool draw_alarm_ring(uint32_t now);
+static void pet_tick(void);
+static void pet_open(void);
+static void pet_load(void);
+static void pet_save(void);
+static int ga_n, ga_off, ga_play;
 static bool tap_alarm_ring(int x, int y, uint32_t now);
 static void alarm_stop(bool snooze);
 static void draw_face_kody(uint32_t now);
@@ -87,6 +96,9 @@ static void fl_open(const char *dir);
 static int fo_off;
 static void os_open_named(const char *nm);
 static bool ble_asking(void);
+static void bi_open(void);
+static bool bi_dock_last;
+#define BI_LOCK() ((V_APP == view) && (A_BIOS == app))   /* BIOS helper open: stay, no swipes/buttons out */
 
 /* ---- apps ---- */
 
@@ -94,7 +106,7 @@ enum { A_NOTIF, A_TIMER, A_HOME,
 #if CONFIG_BT_ENABLED
        A_PHONE,
 #endif
-       A_STORE, A_FILES, A_FOLDER, A_SET, A_STEPS, A_ALARM, A_CAL, A_MUSIC, A_FINDPH, A_SLEEP, A_BATT, A_WIFI, A_INFO, A_N };
+       A_DESK, A_STORE, A_FILES, A_FOLDER, A_SET, A_STEPS, A_ALARM, A_CAL, A_MUSIC, A_FINDPH, A_SLEEP, A_BATT, A_WIFI, A_INFO, A_PET, A_GALLERY, A_BIOS, A_DOT, A_N };
 typedef struct {
     const char *name;
     uint16_t disc;
@@ -103,11 +115,12 @@ typedef struct {
 } app_t;
 static const app_t APPS[A_N] = {
     { "Notifications", C_BLUE, C_SOFT, &KI_LIST_40 },
-    { "Timer", C_YEL, C_SOFT, &KI_CLOCK_40 },
+    { "Clock", C_YEL, C_SOFT, &KI_CLOCK_40 },
     { "Home", C_OK, C_SOFT, &KI_HOME_40 },
 #if CONFIG_BT_ENABLED
     { "iPhone", C_BLUE, C_SOFT, &KI_BT_46 },
 #endif
+    { "Desktop", C_YEL, C_SOFT, &KI_SHARE_46 },
     { "Store", C_BLUE, C_LIGHT, &KI_SHARE_46 },
     { "Files", C_YEL, C_SOFT, &KI_LIST_40 },
     { "Apps", C_RED, C_LIGHT, &KI_MORE_46 },
@@ -121,6 +134,10 @@ static const app_t APPS[A_N] = {
     { "Battery", C_OK, C_SOFT, &KI_POWER_46 },
     { "Wi-Fi", C_MED, C_SOFT, &KI_WIFI_46 },
     { "Info", C_OFF, C_LIGHT, &KI_MORE_46 },
+    { "Pet", C_RED, C_LIGHT, &KI_HEART_40 },
+    { "Mascot", C_YEL, C_SOFT, &KI_LIST_40 },
+    { "BIOS helper", C_BLUE, C_LIGHT, &KI_POWER_46 },
+    { "Kode Dot", C_BLUE, C_SOFT, &KI_SHARE_46 },
 };
 
 enum { V_FACE, V_APPS, V_CC, V_APP };
@@ -149,6 +166,14 @@ static int nnotes;
 static uint32_t banner_until, find_until;
 static int timer_set = 300, timer_left = 300;
 static bool timer_run;
+/* Clock app: one app for the alarm, the timer and the stopwatch (tabs), the mascot at half size below */
+enum { CK_ALARM, CK_TIMER, CK_SW, CK_N };
+static int ck_tab = CK_TIMER;
+static bool sw_run;
+static uint32_t sw_t0, sw_acc;          /* running since sw_t0; time banked before that (ms) */
+static uint32_t sw_lap[3];              /* last laps, newest first (ms) */
+static int sw_nlap;
+static uint32_t ck_react;               /* when the mascot next looks at the time */
 static uint32_t timer_tick, alarm_until;
 static bool home_on[3];
 static uint32_t last_status, last_sim;
@@ -163,6 +188,7 @@ static esp_pm_lock_handle_t s_fast;   /* the CPU at full speed while the screen 
 static bool rest_dark;
 static int set_goal = 8000;
 static int set_face;   /* the watch face (see draw_face) */
+static bool set_hammie;   /* mascot on the Kody face: Hammie instead of Kody */
 static int al_h = 7, al_m = 30;
 static bool al_on, al_wd;            /* on; weekdays only */
 static uint32_t al_ring_until;       /* ringing until (ms), 0 = quiet */
@@ -209,10 +235,13 @@ static char wx_c[20];     /* HA condition: sunny, cloudy, rainy, ... */
 static bool resting;
 static char app_get_id[24];
 static uint32_t shot_until, shot_last;
+static volatile bool snap_req;          /* BOOT+Power: send the next frame full size (KWS2) */
+static uint32_t snap_msg_until, snap_req_at;
+static char snap_msg[40];
 static int rem_x0, rem_y0, rem_x1, rem_y1;
 static uint32_t rem_t0, rem_ms;
 static bool rem_top, rem_bot;
-#define STORE_BASE "https://hub.example.com/static/watchapps/"
+#define STORE_BASE "https://hub.example.com/oud/static/watchapps/"
 static int st_rm = -1;
 static int st_off;      /* the first row shown */
 static uint32_t last_input;
@@ -399,10 +428,44 @@ static void del_note(int i)
 }
 
 /* the iPhone's lines (ble.h) */
+static void on_link(const char *m);
+static void os_open_named(const char *nm);
+static void apply_bright(void);
+
+/* Kode's phone app, through the Kode Dot pose (ble.c): its buttons, brightness, sound, an app to open */
+static void on_dot(const char *m)
+{
+    int v = 0;
+    if ( 0 == strcmp(m, "btn top") ) { on_link("rbtn top"); }
+    else if ( 0 == strcmp(m, "btn bot") ) { on_link("rbtn bot"); }
+    else if ( 0 == strcmp(m, "btn left") ) { on_link("rswipe 330 251 80 251"); }    /* the pad: swipes across the glass */
+    else if ( 0 == strcmp(m, "btn right") ) { on_link("rswipe 80 251 330 251"); }
+    else if ( 0 == strcmp(m, "btn up") ) { on_link("rswipe 205 140 205 380"); }
+    else if ( 0 == strcmp(m, "btn down") ) { on_link("rswipe 205 380 205 140"); }
+    else if ( 1 == sscanf(m, "bright %d", &v) )
+    {
+        if ( v < 10 ) { v = 10; }
+        if ( v > 100 ) { v = 100; }
+        set_bright = v;
+        kk_best_put("os_bright2", set_bright);
+        apply_bright();
+    }
+    else if ( 1 == sscanf(m, "sound %d", &v) ) { sound_set_on(0 != v); kk_best_put("os_sound", v ? 2 : 1); }
+    else if ( 0 == strncmp(m, "open ", 5) ) { os_open_named(m + 5); }
+    else if ( 0 == strncmp(m, "get ", 4) )
+    {
+        /* Kode's app installed a Dot app: the Store's watch build of it */
+        (void)snprintf(app_get_id, sizeof(app_get_id), "%s", m + 4);
+        apps_refresh(STORE_BASE "index.txt");
+        wake();
+    }
+}
+
 static void on_ble(char *m)
 {
     unsigned long uid = 0;
     int n = 0;
+    if ( 0 == strncmp(m, "bdot ", 5) ) { on_dot(m + 5); return; }
     if ( (1 == sscanf(m, "bnote %lu %n", &uid, &n)) && n )
     {
         char *app = m + n, *title = strchr(app, '|'), *msg = NULL;
@@ -461,6 +524,17 @@ static void home_toggle(int i)
 static void open_app(int a)
 {
     if ( (a < 0) || (a >= A_N) ) { return; }
+    if ( A_ALARM == a ) { a = A_TIMER; ck_tab = CK_ALARM; }
+    else if ( A_TIMER == a )
+    {
+        if ( timer_run ) { ck_tab = CK_TIMER; }
+        else if ( sw_run ) { ck_tab = CK_SW; }
+    }
+    if ( A_TIMER == a ) { kody_play(KODY_LOOP); ck_react = 0; }
+    if ( (A_PET != a) && (A_GALLERY != a) ) { kody_stop_file(); }
+    if ( A_PET == a ) { kody_play(KODY_LOOP); pet_open(); }
+    if ( A_BIOS == a ) { bi_open(); }
+    if ( A_GALLERY == a ) { ga_n = -1; ga_off = 0; ga_play = -1; kody_stop_file(); }
     app = a;
     view = V_APP;
     if ( A_WIFI == a ) { wifi_ui_back(); }
@@ -475,6 +549,7 @@ static void open_app(int a)
 
 static void go_screen(int s)
 {
+    if ( BI_LOCK() ) { return; }
     s = ((s % 4) + 4) % 4;
     if ( 0 == s ) { view = V_FACE; }
     else { open_app((1 == s) ? A_NOTIF : (2 == s) ? A_TIMER : A_HOME); }
@@ -491,6 +566,11 @@ static void on_link(const char *m)
 {
     int a = 0;
     if ( fs_on_line(m) ) { return; }
+    {
+        char fh[200];
+        if ( fhn_line(m, fh, sizeof(fh)) ) { (void)net_send(fh, strlen(fh)); return; }
+    }
+    if ( 0 == strncmp(m, "desk ", 5) ) { ddesk_hub_line(m + 5); return; }   /* Desktop's viewers on the hub */
     if ( 0 == strncmp(m, "os open ", 8) ) { os_open_named(m + 8); return; }
     if ( 0 == strcmp(m, "alarm ring") ) { al_ring_until = kk_ms() + 120000U; view = V_FACE; wake(); return; }
     {
@@ -563,10 +643,14 @@ static void on_link(const char *m)
     else if ( 0 == strcmp(m, "prev") ) { go_screen(cur_screen() - 1); }
     else if ( 1 == sscanf(m, "timer add %d", &a) ) { timer_add(a); }
     else if ( 0 == strcmp(m, "timer toggle") ) { timer_toggle(); }
+    else if ( 0 == strncmp(m, "mlib sync", 9) ) { (void)mlib_sync(strstr(m, "kody") ? "kody" : strstr(m, "hammie") ? "hammie" : (set_hammie ? "hammie" : "kody")); }
     else if ( 0 == strcmp(m, "timer reset") ) { timer_run = false; timer_left = timer_set = 300; }
     else if ( 1 == sscanf(m, "home %d", &a) ) { home_toggle(a); }
     else if ( 0 == strncmp(m, "ota ", 4) ) { (void)ota_start(m + 4); wake(); }
     else if ( 0 == strcmp(m, "shot") ) { shot_until = kk_ms() + 6000U; }
+    else if ( 0 == strcmp(m, "snap") ) { snap_req = true; snap_req_at = kk_ms(); wake(); }
+    else if ( 0 == strncmp(m, "snapok", 6) ) { snprintf(snap_msg, sizeof(snap_msg), "Saved to Home Assistant"); snap_msg_until = kk_ms() + 2200U; }
+    else if ( 0 == strcmp(m, "snapfail") ) { snprintf(snap_msg, sizeof(snap_msg), "Home Assistant upload failed"); snap_msg_until = kk_ms() + 2600U; }
     else if ( 2 == sscanf(m, "rtap %d %d", &rem_x0, &rem_y0) ) { rem_x1 = rem_x0; rem_y1 = rem_y0; rem_t0 = kk_ms(); rem_ms = 120; wake(); }
     else if ( 4 == sscanf(m, "rswipe %d %d %d %d", &rem_x0, &rem_y0, &rem_x1, &rem_y1) ) { rem_t0 = kk_ms(); rem_ms = 260; wake(); }
     else if ( 0 == strcmp(m, "rbtn top") ) { rem_top = true; }
@@ -575,7 +659,7 @@ static void on_link(const char *m)
     else if ( 0 == strncmp(m, "app remove ", 11) ) { kk_link_send("app removed %s %d", m + 11, apps_remove(m + 11) ? 1 : 0); }
     else if ( 0 == strncmp(m, "app get ", 8) )
     {
-        /* after the catalog is loaded, in the main loop */
+        /* after the catalog is loaded: like the other jobs, in the main loop */
         (void)snprintf(app_get_id, sizeof(app_get_id), "%s", m + 8);
         apps_refresh(STORE_BASE "index.txt");
     }
@@ -653,6 +737,56 @@ static void tap_store(int x, int y, uint32_t now)
         else if ( it->installed ) { st_rm = i; st_rm_until = now + 3000U; }   /* tap the name: offer Remove */
         return;
     }
+}
+
+/* ---- Desktop: Dot Desktop, a big desktop in a browser over Wi-Fi ---- */
+static void draw_desk(void)
+{
+    net_status_t st;
+    net_status(&st);
+    text_c(&KF_TITLE, CX, 96, "Dot Desktop", C_LIGHT);
+    char v[48];
+    if ( !ddesk_running() )
+    {
+        text_c(&KF_CAPTION, CX, 136, "A big desktop in any browser", C_MED);
+        bool const ok = st.wifi_up;
+        kk_round(CX - 130, 320, 260, 70, 35, ok ? C_OK : C_OFF);
+        text_c(&KF_NAME, CX, 355 - KF_NAME.cap / 2, ok ? "Start" : "Needs Wi-Fi", ok ? C_SOFT : C_MED);
+        text_c(&KF_CAPTION, CX, 420, "runs until the watch restarts", C_REST);
+    }
+    else
+    {
+        (void)snprintf(v, sizeof(v), "http://%s", st.ip[0] ? st.ip : "-");
+        text_c(&KF_NAME, CX, 132, v, st.wifi_up ? C_OK : C_MED);
+        int tw = 0, th = 0;
+        const uint16_t *const tp = ddesk_thumb(&tw, &th);
+        if ( tp ) { kk_blit_rect((KK_W - tw) / 2, 172, tw, th, tp); }
+        int viewers = 0, fps = 0, kbps = 0;
+        ddesk_stats(&viewers, &fps, &kbps);
+        (void)snprintf(v, sizeof(v), "%d %s, %d fps, %d kB/s", viewers, (1 == viewers) ? "viewer" : "viewers", fps, kbps);
+        text_c(&KF_CAPTION, CX, 172 + 234 + 14, v, C_MED);
+        text_c(&KF_CAPTION, CX, 452, "anywhere: hub.example.com/oud/desk", C_REST);
+        text_c(&KF_CAPTION, CX, 478, "drag: move   tap: click", C_REST);
+    }
+    back_bar("Desktop");
+}
+
+static void desk_line(const char *l) { kk_link_send("%s", l); }
+
+static void tap_desk(int x, int y)
+{
+    net_status_t st;
+    net_status(&st);
+    if ( !ddesk_running() )
+    {
+        if ( st.wifi_up && hit(x, y, CX - 130, 320, 260, 70) )
+        {
+            ddesk_set_link(net_send_bin, desk_line);
+            (void)ddesk_start();
+        }
+        return;
+    }
+    ddesk_click();
 }
 
 /* ---- the day's steps ---- */
@@ -749,9 +883,68 @@ static void shot_task(void *arg)
     }
 }
 
+/* BOOT+Power screenshot: the whole screen, same runs as KWS1 but "KWS2" and full size.
+ * The hub turns it into a PNG in Home Assistant's media folder and answers snapok/snapfail. */
+static uint8_t *snap_buf;
+static volatile size_t snap_len;
+static SemaphoreHandle_t snap_go;
+
+static void snap_task(void *arg)
+{
+    (void)arg;
+    for ( ;; )
+    {
+        if ( pdTRUE != xSemaphoreTake(snap_go, portMAX_DELAY) ) { continue; }
+        bool const ok = net_send_bin_wait(snap_buf, snap_len, 8000);
+        if ( !ok ) { snprintf(snap_msg, sizeof(snap_msg), "Screenshot not sent"); snap_msg_until = kk_ms() + 2600U; }
+        heap_caps_free(snap_buf);
+        snap_buf = NULL;
+        snap_len = 0;
+    }
+}
+
+static void snap_take(const uint16_t *fb)
+{
+    snap_req = false;
+    if ( !net_hub_up() ) { snprintf(snap_msg, sizeof(snap_msg), "No hub: screenshot not sent"); snap_msg_until = kk_ms() + 2600U; return; }
+    if ( (NULL != snap_buf) || (0 != snap_len) ) { return; }   /* one at a time */
+    if ( NULL == snap_go )
+    {
+        snap_go = xSemaphoreCreateBinary();
+        if ( (NULL == snap_go) || (pdPASS != xTaskCreatePinnedToCore(snap_task, "snap", 4096, NULL, 2, NULL, 0)) ) { snap_go = NULL; return; }
+    }
+    snap_buf = heap_caps_malloc(8 + (size_t)KK_W * KK_H * 4, MALLOC_CAP_SPIRAM);
+    if ( NULL == snap_buf ) { snprintf(snap_msg, sizeof(snap_msg), "No memory for screenshot"); snap_msg_until = kk_ms() + 2600U; return; }
+    uint8_t *o = snap_buf;
+    memcpy(o, "KWS2", 4);
+    o[4] = (uint8_t)KK_W; o[5] = (uint8_t)(KK_W >> 8); o[6] = (uint8_t)KK_H; o[7] = (uint8_t)(KK_H >> 8);
+    o += 8;
+    uint16_t run_c = fb[0], run_n = 0;
+    for ( int i = 0; i < KK_W * KK_H; ++i )
+    {
+        uint16_t const c = fb[i];
+        if ( (run_n > 0) && ((c != run_c) || (0xFFFF == run_n)) )
+        {
+            o[0] = (uint8_t)run_n; o[1] = (uint8_t)(run_n >> 8); o[2] = (uint8_t)run_c; o[3] = (uint8_t)(run_c >> 8);
+            o += 4;
+            run_n = 0;
+        }
+        run_c = c;
+        ++run_n;
+    }
+    o[0] = (uint8_t)run_n; o[1] = (uint8_t)(run_n >> 8); o[2] = (uint8_t)run_c; o[3] = (uint8_t)(run_c >> 8);
+    o += 4;
+    snap_len = (size_t)(o - snap_buf);
+    snprintf(snap_msg, sizeof(snap_msg), "Screenshot");
+    snap_msg_until = kk_ms() + 1500U;
+    kk_buzz(60);
+    (void)xSemaphoreGive(snap_go);
+}
+
 void kk_frame_hook(const uint16_t *fb)
 {
     uint32_t const now = kk_ms();
+    if ( snap_req && ((now - snap_req_at) >= 120U) ) { snap_take(fb); }
     if ( (shot_until < now) || (0 != shot_len) || ((now - shot_last) < 400U) || !net_hub_up() ) { return; }
     if ( NULL == shot_buf )
     {
@@ -804,6 +997,7 @@ static void tick(uint32_t now)
     battery = kk_battery();
     charging = kk_charging();
     steps_tick(now);
+    pet_tick();
     {
         kk_clock_t hc;
         kody_set_hour(kk_clock(&hc) ? hc.hour : -1);
@@ -826,6 +1020,7 @@ static void tick(uint32_t now)
                 timer_run = false;
                 alarm_until = now + 30000;
                 add_note("Timer done");
+                kody_play(KODY_NOTICE);
                 break;
             }
         }
@@ -866,6 +1061,9 @@ static void load_settings(void)
     al_wd = (ao & 2) != 0;
     long const f = kk_best_get("os_face");
     if ( f >= 1 ) { set_face = (int)(f - 1); }
+    set_hammie = (kk_best_get("os_mascot") == 2);   /* 2 = Hammie; unset or 1 = Kody */
+    pet_load();
+    kody_set_mascot(set_hammie);
 }
 
 static void save_settings(void)
@@ -878,6 +1076,7 @@ static void save_settings(void)
     kk_best_put("os_aod", set_aod ? 2 : 1);
     kk_best_put("os_goal", set_goal);
     kk_best_put("os_face", set_face + 1);
+    kk_best_put("os_mascot", set_hammie ? 2 : 1);
     kk_best_put("os_al_h", al_h + 1);
     kk_best_put("os_al_m", al_m + 1);
     kk_best_put("os_al_on", (al_on ? 1 : 0) | (al_wd ? 2 : 0) | 4);
@@ -904,6 +1103,8 @@ static void maybe_rest(uint32_t now)
     int const secs = REST_S[set_rest];   /* the setting, on the wrist and in the dock alike */
     if ( 0 == secs ) { return; }
     if ( (V_APP == view) && (A_WIFI == app) && wifi_ui_modal() ) { return; }
+    if ( (V_APP == view) && (A_DESK == app) ) { return; }   /* the glass is a touchpad */
+    if ( (V_APP == view) && (A_BIOS == app) ) { return; }   /* typing into a PC: stay awake */
     if ( (find_until > now) || (banner_until > now) || (alarm_until > now) ) { return; }
     if ( call_uid || ble_asking() ) { return; }
     if ( al_ring_until > now ) { return; }
@@ -1172,8 +1373,8 @@ static void draw_rest(void)
 
 /* ---- the launcher's rail ---- */
 
-/* The rail shows these; the Store's apps are in the Apps folder. */
-static const int RAIL[] = { A_NOTIF, A_TIMER, A_CAL, A_MUSIC, A_FINDPH, A_ALARM, A_STEPS, A_SLEEP, A_HOME, A_FOLDER, A_STORE, A_FILES,
+/* The rail shows these; Desktop, Kode Dot and the Store's apps are in the Apps folder. */
+static const int RAIL[] = { A_NOTIF, A_PET, A_TIMER, A_GALLERY, A_CAL, A_MUSIC, A_FINDPH, A_STEPS, A_SLEEP, A_HOME, A_BIOS, A_FOLDER, A_STORE, A_FILES,
 #if CONFIG_BT_ENABLED
                             A_PHONE,
 #endif
@@ -1502,31 +1703,168 @@ static void tap_notif(int x, int y)
     }
 }
 
-#define TM_CY 230
-#define TM_R 165
-static void draw_timer(void)
+/* ---- Clock: Alarm | Timer | Stopwatch, and the mascot ---- */
+
+#define CK_TABY 84
+#define CK_TABH 44
+#define CK_TIMEY 150
+#define CK_BTNY 252
+#define CK_BTNH 56
+#define CK_MASCOT_Y (KK_H - KODY_H / 2)
+
+static uint32_t sw_ms(void) { return sw_acc + (sw_run ? (kk_ms() - sw_t0) : 0U); }
+
+static void sw_text(char *t, size_t cap, uint32_t ms)
 {
-    arc(CX, TM_CY, TM_R - 12, TM_R, 0.0f, PI2, C_OFF);
-    if ( timer_set > 0 )
-    {
-        float const p = (float)timer_left / (float)timer_set;
-        if ( p > 0.0f ) { arc(CX, TM_CY, TM_R - 12, TM_R, 0.0f, PI2 * p, timer_run ? C_YEL : C_REST); }
-    }
-    char t[8];
-    (void)snprintf(t, sizeof(t), "%d:%02d", timer_left / 60, timer_left % 60);
-    text_c(&KF_CLOCK, CX, TM_CY - KF_CLOCK.cap / 2 - 10, t, (alarm_until > kk_ms()) ? C_RED : C_LIGHT);
-    text_c(&KF_CAPTION, CX, TM_CY + 52, timer_run ? "running" : "paused", C_MED);
-    pill(26, 400, 108, 64, "+1", C_OFF, C_LIGHT);
-    pill(CX - 64, 400, 128, 64, timer_run ? "Pause" : "Start", timer_run ? C_YEL : C_OK, C_SOFT);
-    pill(KK_W - 134, 400, 108, 64, "Reset", C_OFF, C_LIGHT);
-    back_bar("Timer");
+    uint32_t const ds = ms / 100U, s_ = ds / 10U;
+    if ( s_ >= 3600U ) { (void)snprintf(t, cap, "%lu:%02lu:%02lu", (unsigned long)(s_ / 3600U), (unsigned long)(s_ / 60U % 60U), (unsigned long)(s_ % 60U)); }
+    else { (void)snprintf(t, cap, "%lu:%02lu.%lu", (unsigned long)(s_ / 60U), (unsigned long)(s_ % 60U), (unsigned long)(ds % 10U)); }
 }
 
-static void tap_timer(int x, int y)
+static void draw_clock_tabs(void)
 {
-    if ( hit(x, y, 26, 400, 108, 64) ) { timer_add(60); }
-    else if ( hit(x, y, CX - 64, 400, 128, 64) ) { timer_toggle(); }
-    else if ( hit(x, y, KK_W - 134, 400, 108, 64) ) { timer_run = false; timer_left = timer_set = 300; }
+    static const char *const T[CK_N] = { "Alarm", "Timer", "Stopwatch" };
+    static const int X[CK_N] = { 14, 132, 250 }, W_[CK_N] = { 112, 112, 146 };
+    for ( int i = 0; i < CK_N; ++i )
+    {
+        bool const on = (i == ck_tab);
+        bool const busy = ((CK_TIMER == i) && timer_run) || ((CK_SW == i) && sw_run) || ((CK_ALARM == i) && al_on);
+        kk_round(X[i], CK_TABY, W_[i], CK_TABH, CK_TABH / 2, on ? C_YEL : C_ROW);
+        text_c(&KF_BODY, X[i] + W_[i] / 2, CK_TABY + (CK_TABH - KF_BODY.cap) / 2, T[i], on ? C_SOFT : (busy ? C_YEL : C_MED));
+    }
+}
+
+static void draw_clock(void)
+{
+    uint32_t const now = kk_ms();
+    /* the mascot first: its box is black, the buttons go over nothing of it */
+    kody_draw_half(g_fb, (KK_W - KODY_W / 2) / 2, CK_MASCOT_Y, now);
+    bool const busy = timer_run || sw_run;
+    if ( 0U == ck_react ) { ck_react = now + 6000U; }
+    else if ( now > ck_react )
+    {
+        kody_play(busy ? KODY_TIME : ((kk_rand(2) == 0) ? KODY_LOOKS : KODY_TIME));
+        ck_react = now + (busy ? 9000U : 18000U) + kk_rand(6000U);
+    }
+    draw_clock_tabs();
+    char t[16];
+    switch ( ck_tab )
+    {
+    case CK_ALARM:
+        (void)snprintf(t, sizeof(t), "%02d:%02d", al_h, al_m);
+        text_c(&KF_CLOCK, CX, CK_TIMEY, t, al_on ? C_LIGHT : C_REST);
+        pill(14, CK_BTNY, 46, CK_BTNH, "-", C_OFF, C_LIGHT);
+        pill(64, CK_BTNY, 46, CK_BTNH, "+", C_OFF, C_LIGHT);
+        pill(KK_W - 110, CK_BTNY, 46, CK_BTNH, "-", C_OFF, C_LIGHT);
+        pill(KK_W - 60, CK_BTNY, 46, CK_BTNH, "+", C_OFF, C_LIGHT);
+        pill(118, CK_BTNY, KK_W - 236, CK_BTNH, al_on ? "On" : "Off", al_on ? C_OK : C_OFF, al_on ? C_SOFT : C_LIGHT);
+        text_c(&KF_CAPTION, CX, CK_BTNY + CK_BTNH + 8, al_wd ? "Mon - Fri  (tap)" : "Every day  (tap)", C_MED);
+        if ( al_snooze_h >= 0 )
+        {
+            char sn[24];
+            (void)snprintf(sn, sizeof(sn), "snoozed till %02d:%02d", al_snooze_h, al_snooze_m);
+            text_c(&KF_CAPTION, CX, CK_TIMEY - 22, sn, C_YEL);
+        }
+        break;
+    case CK_TIMER:
+        (void)snprintf(t, sizeof(t), "%d:%02d", timer_left / 60, timer_left % 60);
+        text_c(&KF_CLOCK, CX, CK_TIMEY, t, (alarm_until > now) ? C_RED : (timer_run ? C_YEL : C_LIGHT));
+        if ( timer_set > 0 )
+        {
+            int const w = KK_W - 80;
+            kk_round(40, CK_TIMEY + KF_CLOCK.cap + 12, w, 6, 3, C_OFF);
+            int const f = (int)((long)w * timer_left / timer_set);
+            if ( f > 0 ) { kk_round(40, CK_TIMEY + KF_CLOCK.cap + 12, f, 6, 3, timer_run ? C_YEL : C_REST); }
+        }
+        pill(14, CK_BTNY, 104, CK_BTNH, "+1 min", C_OFF, C_LIGHT);
+        pill(124, CK_BTNY, 162, CK_BTNH, timer_run ? "Pause" : "Start", timer_run ? C_YEL : C_OK, C_SOFT);
+        pill(292, CK_BTNY, 104, CK_BTNH, "Reset", C_OFF, C_LIGHT);
+        break;
+    default:
+    {
+        /* big m:ss (h:mm past an hour), small .tenth (:ss): the clock font has digits and ':' only */
+        uint32_t const ms = sw_ms(), ds = ms / 100U, s_ = ds / 10U;
+        char sm[8];
+        if ( s_ >= 3600U )
+        {
+            (void)snprintf(t, sizeof(t), "%lu:%02lu", (unsigned long)(s_ / 3600U), (unsigned long)(s_ / 60U % 60U));
+            (void)snprintf(sm, sizeof(sm), ":%02lu", (unsigned long)(s_ % 60U));
+        }
+        else
+        {
+            (void)snprintf(t, sizeof(t), "%lu:%02lu", (unsigned long)(s_ / 60U), (unsigned long)(s_ % 60U));
+            (void)snprintf(sm, sizeof(sm), ".%lu", (unsigned long)(ds % 10U));
+        }
+        uint16_t const col = sw_run ? C_YEL : C_LIGHT;
+        int const wb = kf_width(&KF_CLOCK, t), ws = kf_width(&KF_NAME, sm);
+        int const x = CX - (wb + 6 + ws) / 2;
+        text(&KF_CLOCK, x, CK_TIMEY, t, col);
+        text(&KF_NAME, x + wb + 6, CK_TIMEY + KF_CLOCK.cap - KF_NAME.cap, sm, col);
+    }
+        pill(14, CK_BTNY, 186, CK_BTNH, sw_run ? "Stop" : "Start", sw_run ? C_YEL : C_OK, C_SOFT);
+        pill(210, CK_BTNY, 186, CK_BTNH, sw_run ? "Lap" : "Reset", C_OFF, C_LIGHT);
+        for ( int i = 0; i < sw_nlap && i < 1; ++i )
+        {
+            char l[24], v[16];
+            sw_text(v, sizeof(v), sw_lap[i]);
+            (void)snprintf(l, sizeof(l), "Lap %d  %s", sw_nlap, v);
+            text_c(&KF_CAPTION, CX, CK_BTNY + CK_BTNH + 8, l, C_MED);
+        }
+        break;
+    }
+    back_bar("Clock");
+}
+
+static void tap_clock(int x, int y)
+{
+    if ( (y >= CK_TABY) && (y < CK_TABY + CK_TABH) )
+    {
+        ck_tab = (x < 128) ? CK_ALARM : (x < 246) ? CK_TIMER : CK_SW;
+        sound_play(SND_CLICK);
+        return;
+    }
+    if ( y >= CK_MASCOT_Y + 20 ) { kody_play(KODY_LOOKS); return; }   /* poke the mascot */
+    bool const row = (y >= CK_BTNY) && (y < CK_BTNY + CK_BTNH);
+    switch ( ck_tab )
+    {
+    case CK_ALARM:
+    {
+        bool ch = true;
+        if ( row && hit(x, y, 14, CK_BTNY, 46, CK_BTNH) ) { al_h = (al_h + 23) % 24; }
+        else if ( row && hit(x, y, 64, CK_BTNY, 46, CK_BTNH) ) { al_h = (al_h + 1) % 24; }
+        else if ( row && hit(x, y, KK_W - 110, CK_BTNY, 46, CK_BTNH) ) { al_m = (al_m + 59) % 60; }
+        else if ( row && hit(x, y, KK_W - 60, CK_BTNY, 46, CK_BTNH) ) { al_m = (al_m + 5) % 60; }
+        else if ( row ) { al_on = !al_on; if ( al_on ) { kody_play(KODY_NOTICE); } }
+        else if ( (y >= CK_BTNY + CK_BTNH) && (y < CK_MASCOT_Y + 20) ) { al_wd = !al_wd; }
+        else { ch = false; }
+        if ( ch ) { al_done_day = -1; sound_play(SND_CLICK); save_settings(); }
+        break;
+    }
+    case CK_TIMER:
+        if ( !row ) { return; }
+        if ( x < 120 ) { timer_add(60); }
+        else if ( x < 290 ) { timer_toggle(); if ( timer_run ) { kody_play(KODY_TIME); } }
+        else { timer_run = false; timer_left = timer_set = 300; }
+        sound_play(SND_CLICK);
+        break;
+    default:
+        if ( !row ) { return; }
+        if ( x < 205 )
+        {
+            if ( sw_run ) { sw_acc += kk_ms() - sw_t0; sw_run = false; }
+            else { sw_t0 = kk_ms(); sw_run = true; kody_play(KODY_TIME); }
+        }
+        else if ( sw_run )
+        {
+            sw_lap[2] = sw_lap[1];
+            sw_lap[1] = sw_lap[0];
+            sw_lap[0] = sw_ms();
+            ++sw_nlap;
+        }
+        else { sw_acc = 0; sw_nlap = 0; }
+        sound_play(SND_CLICK);
+        break;
+    }
 }
 
 #define HM_Y0 88
@@ -1912,7 +2250,7 @@ static void tap_files(int x, int y, uint32_t now)
     }
 }
 
-/* ---- the Apps folder: the Store's installed apps ---- */
+/* ---- the Apps folder: Desktop, Kode Dot, and the Store's installed apps ---- */
 
 #define FO_COLS 2
 #define FO_ROWS 3
@@ -1926,6 +2264,8 @@ EXT_RAM_BSS_ATTR static apps_item_t fo_cat[APPS_MAX];
 static int fo_items(fo_item_t *out, int max)
 {
     int n = 0;
+    out[n++] = (fo_item_t){ A_DESK, -1 };
+    out[n++] = (fo_item_t){ A_DOT, -1 };
     int const c = apps_list(fo_cat, APPS_MAX);
     for ( int i = 0; (i < c) && (n < max); ++i ) { if ( fo_cat[i].installed ) { out[n++] = (fo_item_t){ -1, i }; } }
     return n;
@@ -2004,10 +2344,10 @@ static void os_open_named(const char *nm)
 /* ---- Settings ---- */
 
 #define SE_Y0 80
-#define SE_RH 46
+#define SE_RH 41
 #define FACES 3
 static const char *const FACE_NAME[FACES] = { "Kody", "Big", "Rings" };
-enum { SE_BRIGHT, SE_REST, SE_AOD, SE_SOUND, SE_RAISE, SE_TAPW, SE_GOAL, SE_FACE, SE_ABOUT, SE_N };
+enum { SE_BRIGHT, SE_REST, SE_AOD, SE_SOUND, SE_RAISE, SE_TAPW, SE_GOAL, SE_FACE, SE_MASCOT, SE_ABOUT, SE_N };
 
 static void se_value(int r, char *v, size_t cap, uint16_t *col)
 {
@@ -2025,6 +2365,10 @@ static void se_value(int r, char *v, size_t cap, uint16_t *col)
     case SE_TAPW: (void)snprintf(v, cap, "%s", set_tapwake ? "On" : "Off"); *col = set_tapwake ? C_OK : C_MED; break;
     case SE_GOAL: (void)snprintf(v, cap, "%d", set_goal); break;
     case SE_FACE: (void)snprintf(v, cap, "%s", FACE_NAME[set_face % FACES]); break;
+    case SE_MASCOT:
+        (void)snprintf(v, cap, "%s", set_hammie ? "Hammie" : "Kody");
+        if ( set_hammie && !kody_has_hammie() ) { *col = C_MED; }   /* frames without Hammie: Kody stays */
+        break;
     default: (void)snprintf(v, cap, "%s >", KW_VERSION); *col = C_MED; break;
     }
 }
@@ -2032,7 +2376,7 @@ static void se_value(int r, char *v, size_t cap, uint16_t *col)
 static void draw_settings(void)
 {
     static const char *const K[SE_N] = { "Brightness", "Screen off after", "Always-on time", "Sound", "Raise to wake",
-                                         "Tap to wake", "Step goal", "Watch face", "About" };
+                                         "Tap to wake", "Step goal", "Watch face", "Mascot", "About" };
     for ( int r = 0; r < SE_N; ++r )
     {
         char v[24];
@@ -2069,6 +2413,7 @@ static void tap_settings(int x, int y)
     case SE_TAPW: set_tapwake = !set_tapwake; break;
     case SE_GOAL: set_goal = (set_goal >= 15000) ? 4000 : set_goal + 1000; break;
     case SE_FACE: set_face = (set_face + 1) % FACES; break;
+    case SE_MASCOT: set_hammie = !set_hammie; kody_set_mascot(set_hammie); break;
     default: open_app(A_INFO); return;
     }
     sound_play(SND_CLICK);
@@ -2181,7 +2526,7 @@ static bool tap_alarm_ring(int x, int y, uint32_t now)
     return true;
 }
 
-static void draw_alarm(void)
+__attribute__((unused)) static void draw_alarm(void)
 {
     char t[8];
     (void)snprintf(t, sizeof(t), "%02d:%02d", al_h, al_m);
@@ -2204,7 +2549,7 @@ static void draw_alarm(void)
     back_bar("Alarm");
 }
 
-static void tap_alarm(int x, int y)
+__attribute__((unused)) static void tap_alarm(int x, int y)
 {
     bool ch = true;
     if ( hit(x, y, 114, 200, 80, 60) ) { al_h = (al_h + 1) % 24; }
@@ -2404,6 +2749,350 @@ static void tap_music(int x, int y)
     {
         kk_link_send("mu %s", cmd);
         sound_play(SND_CLICK);
+    }
+}
+
+/* ---- BIOS helper: the watch as a USB keyboard, playing key profiles into a PC ---- */
+/* The profile language is Dot BIOS Helper's (script.c); see bios.h. */
+
+static bool bi_manual;
+static char bi_code[17];
+static int bi_code_n;
+
+static void bi_btn(int x, int y, int w, int h, const char *l, uint16_t bg, uint16_t fg)
+{
+    kk_round(x, y, w, h, 18, bg);
+    text_c(&KF_BODY, x + w / 2, y + (h - KF_BODY.cap) / 2, l, fg);
+}
+
+/* greedy word wrap, centred, at most @p max lines */
+static void bi_wrap(const kf_font_t *f, int top, int width, const char *s, int max, uint16_t c)
+{
+    char line[80];
+    int n = 0;
+    while ( *s && (n < max) )
+    {
+        int len = 0, fit = 0;
+        while ( s[len] )
+        {
+            int e = len;
+            while ( s[e] && (' ' != s[e]) ) { ++e; }
+            char tmp[80];
+            int const k = (e < (int)sizeof(tmp) - 1) ? e : (int)sizeof(tmp) - 1;
+            memcpy(tmp, s, (size_t)k);
+            tmp[k] = 0;
+            if ( (kf_width(f, tmp) > width) && fit ) { break; }
+            fit = k;
+            len = e;
+            if ( !s[len] ) { break; }
+            ++len;
+        }
+        if ( !fit ) { fit = (int)strlen(s); }
+        int const k = (fit < (int)sizeof(line) - 1) ? fit : (int)sizeof(line) - 1;
+        memcpy(line, s, (size_t)k);
+        line[k] = 0;
+        text_c(f, CX, top + n * (f->cap + 16), line, c);
+        s += fit;
+        while ( ' ' == *s ) { ++s; }
+        ++n;
+    }
+}
+
+#define BI_PX(c) (30 + (c) * 120)
+#define BI_PW 110
+#define BI_PH 54
+static const char *const BI_PAD[3][3] = { { "ESC", "UP", "F10" }, { "LEFT", "DOWN", "RIGHT" }, { "TAB", "ENTER", "SPACE" } };
+static const char *const BI_PADL[3][3] = { { "Esc", "Up", "F10" }, { "Left", "Down", "Right" }, { "Tab", "Enter", "Space" } };
+
+static void bi_draw_pad(int y0)
+{
+    for ( int r = 0; r < 3; ++r )
+    {
+        for ( int c = 0; c < 3; ++c ) { bi_btn(BI_PX(c), y0 + r * (BI_PH + 8), BI_PW, BI_PH, BI_PADL[r][c], C_ROW, C_LIGHT); }
+    }
+}
+
+static bool bi_tap_pad(int x, int y, int y0)
+{
+    for ( int r = 0; r < 3; ++r )
+    {
+        for ( int c = 0; c < 3; ++c )
+        {
+            if ( hit(x, y, BI_PX(c), y0 + r * (BI_PH + 8), BI_PW, BI_PH) )
+            {
+                uint8_t mod;
+                uint8_t const k = hidkb_code(BI_PAD[r][c], &mod);
+                (void)hidkb_tap(mod, k);
+                sound_play(SND_CLICK);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void bi_status(void)
+{
+    const char *s;
+    uint16_t col;
+    if ( !hidkb_active() ) { s = bios_arm_plug() ? "plug-in arms it" : "keyboard off"; col = C_REST; }
+    else if ( hidkb_ready() ) { s = "PC connected"; col = C_OK; }
+    else { s = "no PC (USB)"; col = C_YEL; }
+    kk_disc(CX - kf_width(&KF_CAPTION, s) / 2 - 14, 72, 5, col);
+    text_c(&KF_CAPTION, CX, 66, s, col);
+}
+
+static void bi_open(void)
+{
+    bi_manual = false;
+    bi_code_n = 0;
+    bi_code[0] = 0;
+    bios_select((int)kk_best_get("bi_prof"));
+    bios_stop();
+    bi_dock_last = docked;   /* already on USB power: no auto arm until a fresh plug-in */
+}
+
+/* the keyboard only goes up when asked: a watch on a charger PC must not type into it */
+static bool bi_kb(void) { return hidkb_active() || hidkb_start(); }
+
+static void bi_start(void)
+{
+    if ( bios_errors() ) { sound_play(SND_NOTE); return; }
+    if ( bi_kb() ) { bios_start(kk_ms()); }
+    sound_play(SND_CLICK);
+}
+
+#define BI_PRIMARY 30, 300, 350, 76
+#define BI_SECOND 30, 400, 350, 64
+
+static void draw_bios(void)
+{
+    uint32_t const now = kk_ms();
+    const sc_player_t *pl = bios_player();
+    int const st = bios_state();
+    uint32_t const left = sc_left_ms(pl, now);
+    char t[64];
+    bi_status();
+    if ( bi_manual )
+    {
+        text_c(&KF_BODY, CX, 110, "Manual keys", C_LIGHT);
+        text_c(&KF_CAPTION, CX, 150, "every tap goes to the PC", C_REST);
+        bi_draw_pad(200);
+        bi_btn(BI_SECOND, "Back to profiles", C_OFF, C_LIGHT);
+        back_bar("BIOS helper");
+        return;
+    }
+    switch ( st )
+    {
+    case SC_CONFIRM:
+        bi_wrap(&KF_BODY, 110, 350, bios_title(), 2, C_LIGHT);
+        text_c(&KF_NAME, CX, 200, "Run on this PC?", C_YEL);
+        bi_btn(BI_PRIMARY, "Yes, go", C_OK, KK_BLACK);
+        bi_btn(BI_SECOND, "No", C_ROW, C_LIGHT);
+        break;
+    case SC_ARMED: {
+        bool const blink = ((now / 500U) & 1U) != 0U;
+        uint16_t const ring = pl->need_unplug ? C_YEL : (blink ? C_RED : C_OFF);
+        kk_disc(CX, 190, 86, ring);
+        kk_disc(CX, 190, 76, KK_BLACK);
+        text_c(&KF_NAME, CX, 190 - KF_NAME.cap / 2, "ARMED", C_LIGHT);
+        if ( pl->runs )
+        {
+            (void)snprintf(t, sizeof(t), "%d PC%s done", pl->runs, (1 == pl->runs) ? "" : "s");
+            text_c(&KF_CAPTION, CX, 228, t, C_OK);
+        }
+        bi_wrap(&KF_CAPTION, 286, 360, pl->need_unplug ? "PC has the keyboard: unplug or switch it off first"
+                                                        : "plug in or switch the PC on", 2, pl->need_unplug ? C_YEL : C_MED);
+        if ( left )
+        {
+            (void)snprintf(t, sizeof(t), "disarms in %u min", (unsigned)((left + 59999U) / 60000U));
+            text_c(&KF_CAPTION, CX, 360, t, C_REST);
+        }
+        bi_btn(30, 400, 170, 64, "Go now", C_BLUE, C_LIGHT);
+        bi_btn(210, 400, 170, 64, "Disarm", C_RED, C_LIGHT);
+        break;
+    }
+    case SC_COUNTDOWN:
+        text_c(&KF_CAPTION, CX, 110, "starting in", C_REST);
+        (void)snprintf(t, sizeof(t), "%u", (unsigned)((left + 999U) / 1000U));
+        text_c(&KF_NAME, CX, 160, t, C_YEL);
+        bi_btn(30, 400, 170, 64, "Go now", C_BLUE, C_LIGHT);
+        bi_btn(210, 400, 170, 64, "Cancel", C_ROW, C_LIGHT);
+        break;
+    case SC_SPAM:
+        (void)snprintf(t, sizeof(t), "Pressing %s", pl->text);
+        text_c(&KF_NAME, CX, 110, t, ((now / 250U) % 2U) ? C_YEL : C_LIGHT);
+        if ( !hidkb_ready() || !pl->until ) { text_c(&KF_BODY, CX, 160, "turn the PC on now", C_MED); }
+        else
+        {
+            (void)snprintf(t, sizeof(t), "%u s", (unsigned)((left + 999U) / 1000U));
+            text_c(&KF_BODY, CX, 160, t, C_MED);
+        }
+        (void)snprintf(t, sizeof(t), "step %d / %d", pl->pc + 1, pl->p->n);
+        text_c(&KF_CAPTION, CX, 200, t, C_REST);
+        bi_btn(30, 270, 350, 80, "In setup: Next", C_BLUE, C_LIGHT);
+        bi_btn(BI_SECOND, "Stop", C_RED, C_LIGHT);
+        break;
+    case SC_ASK:
+        (void)snprintf(t, sizeof(t), "step %d / %d", pl->pc + 1, pl->p->n);
+        text_c(&KF_CAPTION, CX, 96, t, C_REST);
+        bi_wrap(&KF_BODY, 124, 360, pl->text, 2, C_LIGHT);
+        bi_draw_pad(196);
+        bi_btn(30, 396, 350, 74, "Next", C_BLUE, C_LIGHT);
+        break;
+    case SC_WAITPC:
+        text_c(&KF_NAME, CX, 140, "Waiting for a PC", C_LIGHT);
+        bi_btn(30, 400, 170, 64, "Skip", C_BLUE, C_LIGHT);
+        bi_btn(210, 400, 170, 64, "Stop", C_RED, C_LIGHT);
+        break;
+    case SC_ENTRY: {
+        int const want = pl->entry_send ? pl->entry_n : 0;
+        char shown[20];
+        int i = 0;
+        for ( ; (i < bi_code_n) && (i < (int)sizeof(shown) - 1); ++i ) { shown[i] = bi_code[i]; }
+        for ( ; (i < want) && (i < (int)sizeof(shown) - 1); ++i ) { shown[i] = '-'; }
+        shown[i] = 0;
+        text_c(&KF_NAME, CX, 94, i ? shown : " ", C_LIGHT);
+        text_c(&KF_CAPTION, CX, 140, pl->text, C_REST);
+        bool const ready = pl->entry_send ? (bi_code_n >= want) : (bi_code_n > 0);
+        static const char *const K[4][3] = { { "1", "2", "3" }, { "4", "5", "6" }, { "7", "8", "9" }, { "Del", "0", "OK" } };
+        for ( int r = 0; r < 4; ++r )
+        {
+            for ( int c = 0; c < 3; ++c )
+            {
+                bool const ok = (3 == r) && (2 == c);
+                bi_btn(BI_PX(c), 172 + r * 80, BI_PW, 72, K[r][c], ok ? (ready ? C_OK : C_OFF) : C_ROW, ok && ready ? KK_BLACK : C_LIGHT);
+            }
+        }
+        break;
+    }
+    case SC_DONE:
+        text_c(&KF_NAME, CX, 120, "Done", C_OK);
+        (void)snprintf(t, sizeof(t), "ran %d time%s", pl->runs, (1 == pl->runs) ? "" : "s");
+        text_c(&KF_CAPTION, CX, 168, t, C_REST);
+        if ( pl->rearm_wait )
+        {
+            bi_wrap(&KF_BODY, 220, 350, "Unplug: it arms again for the next PC", 2, C_YEL);
+            bi_btn(BI_SECOND, "Stop batch", C_RED, C_LIGHT);
+        }
+        else
+        {
+            text_c(&KF_CAPTION, CX, 200, "leave the app to get USB back", C_REST);
+            bi_btn(30, 290, 350, 72, "Again", C_ROW, C_LIGHT);
+            bi_btn(30, 400, 170, 64, "Manual", C_ROW, C_LIGHT);
+            bi_btn(210, 400, 170, 64, "Profiles", C_ROW, C_LIGHT);
+        }
+        break;
+    case SC_RUN:
+        (void)snprintf(t, sizeof(t), "step %d / %d", ((pl->pc < pl->p->n) ? pl->pc : pl->p->n - 1) + 1, pl->p->n);
+        text_c(&KF_NAME, CX, 140, t, C_LIGHT);
+        bi_wrap(&KF_BODY, 200, 360, pl->text, 2, C_MED);
+        if ( !hidkb_ready() ) { text_c(&KF_CAPTION, CX, 300, "no PC yet: the keys wait", C_YEL); }
+        bi_btn(BI_SECOND, "Stop", C_RED, C_LIGHT);
+        break;
+    default: { /* SC_IDLE: the profile */
+        bi_wrap(&KF_BODY, 100, 350, bios_title(), 2, C_LIGHT);
+        if ( bios_errors() )
+        {
+            (void)snprintf(t, sizeof(t), "line %d: %s", bios_error_line(), bios_error());
+            bi_wrap(&KF_CAPTION, 166, 360, t, 2, C_RED);
+        }
+        else
+        {
+            char arm[24];
+            bios_arm_label(arm, sizeof(arm));
+            (void)snprintf(t, sizeof(t), "%s  -  %d steps", arm, pl->p ? pl->p->n : 0);
+            text_c(&KF_CAPTION, CX, 166, t, C_REST);
+            if ( pl->note[0] ) { text_c(&KF_CAPTION, CX, 196, pl->note, C_YEL); }
+        }
+        int const pn = bios_profiles();
+        if ( pn > 1 )   /* one dot per profile; swipe left/right */
+        {
+            int const step = (pn > 16) ? 12 : 18;
+            int const x0 = CX - (pn - 1) * step / 2;
+            for ( int i = 0; i < pn; ++i ) { kk_disc(x0 + i * step, 378, (i == bios_profile()) ? 5 : 3, (i == bios_profile()) ? C_LIGHT : C_REST); }
+        }
+        kk_disc(CX, 290, 70, bios_errors() ? C_OFF : C_OK);
+        text_c(&KF_NAME, CX, 290 - KF_NAME.cap / 2, bios_arm_plug() ? "Arm" : "Start", KK_BLACK);
+        bi_btn(30, 400, 170, 64, "Manual", C_ROW, C_LIGHT);
+        bi_btn(210, 400, 170, 64, "Reload", C_ROW, C_LIGHT);
+        break;
+    }
+    }
+    back_bar("BIOS helper");
+}
+
+static void tap_bios(int x, int y)
+{
+    uint32_t const now = kk_ms();
+    int const st = bios_state();
+    if ( bi_manual )
+    {
+        if ( bi_tap_pad(x, y, 200) ) { return; }
+        if ( hit(x, y, BI_SECOND) ) { bi_manual = false; }
+        return;
+    }
+    switch ( st )
+    {
+    case SC_IDLE:
+        if ( (x - CX) * (x - CX) + (y - 290) * (y - 290) < 76 * 76 ) { bi_start(); }
+        else if ( hit(x, y, 30, 400, 170, 64) ) { bi_manual = bi_kb(); }
+        else if ( hit(x, y, 210, 400, 170, 64) ) { bios_select(bios_profile()); sound_play(SND_CLICK); }
+        break;
+    case SC_CONFIRM:
+        if ( hit(x, y, BI_PRIMARY) ) { bios_confirm(true, now); sound_play(SND_CLICK); }
+        else if ( hit(x, y, BI_SECOND) ) { bios_confirm(false, now); }
+        break;
+    case SC_ARMED:
+    case SC_COUNTDOWN:
+        if ( hit(x, y, 30, 400, 170, 64) ) { bios_go(now); sound_play(SND_CLICK); }
+        else if ( hit(x, y, 210, 400, 170, 64) ) { bios_stop(); }
+        break;
+    case SC_SPAM:
+        if ( hit(x, y, 30, 270, 350, 80) ) { bios_next(now); sound_play(SND_CLICK); }
+        else if ( hit(x, y, BI_SECOND) ) { bios_stop(); }
+        break;
+    case SC_ASK:
+        if ( bi_tap_pad(x, y, 196) ) { return; }
+        if ( hit(x, y, 30, 396, 350, 74) ) { bios_next(now); sound_play(SND_CLICK); }
+        break;
+    case SC_WAITPC:
+        if ( hit(x, y, 30, 400, 170, 64) ) { bios_next(now); }
+        else if ( hit(x, y, 210, 400, 170, 64) ) { bios_stop(); }
+        break;
+    case SC_ENTRY: {
+        const sc_player_t *pl = bios_player();
+        int const max = pl->entry_send ? pl->entry_n : 16;
+        for ( int r = 0; r < 4; ++r )
+        {
+            for ( int c = 0; c < 3; ++c )
+            {
+                if ( !hit(x, y, BI_PX(c), 172 + r * 80, BI_PW, 72) ) { continue; }
+                sound_play(SND_CLICK);
+                if ( r < 3 ) { if ( bi_code_n < max ) { bi_code[bi_code_n++] = (char)('1' + r * 3 + c); } }
+                else if ( 0 == c ) { if ( bi_code_n > 0 ) { --bi_code_n; } }
+                else if ( 1 == c ) { if ( bi_code_n < max ) { bi_code[bi_code_n++] = '0'; } }
+                else if ( pl->entry_send ? (bi_code_n >= max) : (bi_code_n > 0) )
+                {
+                    bi_code[bi_code_n] = 0;
+                    bios_entry(bi_code, now);
+                    bi_code_n = 0;
+                }
+                bi_code[bi_code_n] = 0;
+                return;
+            }
+        }
+        break;
+    }
+    case SC_DONE:
+        if ( bios_player()->rearm_wait ) { if ( hit(x, y, BI_SECOND) ) { bios_stop(); } }
+        else if ( hit(x, y, 30, 290, 350, 72) ) { bi_start(); }
+        else if ( hit(x, y, 30, 400, 170, 64) ) { bi_manual = bi_kb(); }
+        else if ( hit(x, y, 210, 400, 170, 64) ) { bios_select(bios_profile()); }
+        break;
+    default:
+        if ( hit(x, y, BI_SECOND) ) { bios_stop(); }
+        break;
     }
 }
 
@@ -2641,12 +3330,404 @@ static void draw_batt(void)
     back_bar("Battery");
 }
 
+
+/* ---- Pet: the mascot as a little pet. Food, fun and energy run down in real time (kept in NVS,
+ *      caught up from the clock), the buttons feed, play and put to bed, a tap pets him. The
+ *      animations come from the mascot's library on the card (mlib.h) when it is there. ---- */
+
+#define PET_MAX 10000
+static int pet_food = 8000, pet_fun = 8000, pet_en = 8000;
+static long pet_t = -1;            /* minute stamp the stats were last brought up to */
+static bool pet_sleep;
+static long pet_alert = -1;        /* minute stamp of the last "hungry" note */
+static long pet_steps_seen = -1;
+static uint32_t pet_fx_until, pet_poke_ms, pet_saved_ms;
+static int pet_fx;                 /* 0 heart, 1 food, 2 star, 3 zzz */
+static char pet_msg[32];
+static uint32_t pet_msg_until;
+
+static const char *pet_m(void) { return set_hammie ? "hammie" : "kody"; }
+static const char *pet_name(void) { return set_hammie ? "Hammie" : "Kody"; }
+
+static long days_civil(int y, int m, int d)
+{
+    y -= m <= 2;
+    long const era = (y >= 0 ? y : y - 399) / 400;
+    unsigned const yoe = (unsigned)(y - era * 400);
+    unsigned const doy = (153U * (unsigned)(m + (m > 2 ? -3 : 9)) + 2U) / 5U + (unsigned)d - 1U;
+    unsigned const doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return era * 146097L + (long)doe - 719468L;
+}
+
+static long pet_now_min(int *hour)
+{
+    kk_clock_t c;
+    if ( !kk_clock(&c) || (c.year < 2025) ) { return -1; }
+    if ( hour ) { *hour = c.hour; }
+    return days_civil(c.year, c.mon, c.mday) * 1440L + c.hour * 60L + c.min;
+}
+
+static int clampi(int v) { return (v < 0) ? 0 : (v > PET_MAX) ? PET_MAX : v; }
+
+static void pet_save(void)
+{
+    kk_best_put("pt_f", pet_food + 1);
+    kk_best_put("pt_u", pet_fun + 1);
+    kk_best_put("pt_e", pet_en + 1);
+    kk_best_put("pt_t", pet_t);
+    kk_best_put("pt_s", pet_sleep ? 2 : 1);
+    kk_best_put("pt_a", pet_alert);
+}
+
+static void pet_load(void)
+{
+    long v;
+    if ( (v = kk_best_get("pt_f")) >= 1 ) { pet_food = clampi((int)v - 1); }
+    if ( (v = kk_best_get("pt_u")) >= 1 ) { pet_fun = clampi((int)v - 1); }
+    if ( (v = kk_best_get("pt_e")) >= 1 ) { pet_en = clampi((int)v - 1); }
+    v = kk_best_get("pt_t");
+    pet_t = (v > 0) ? v : -1;
+    pet_sleep = (kk_best_get("pt_s") == 2);
+    v = kk_best_get("pt_a");
+    pet_alert = (v > 0) ? v : -1;
+}
+
+/* per minute: food lasts ~10 h, fun ~7 h, energy ~14 h awake and fills in ~3 h asleep; at night he rests */
+static void pet_minute(int hour)
+{
+    bool const night = (hour >= 23) || (hour < 7);
+    pet_food = clampi(pet_food - (night ? 8 : 17));
+    pet_fun = clampi(pet_fun - (pet_sleep || night ? 6 : 24));
+    pet_en = clampi(pet_en + ((pet_sleep || night) ? 55 : -12));
+}
+
+static void pet_tick(void)
+{
+    int hour = 12;
+    long const now = pet_now_min(&hour);
+    if ( now < 0 ) { return; }
+    if ( pet_t < 0 ) { pet_t = now; pet_save(); }
+    long n = now - pet_t;
+    if ( n > 0 )
+    {
+        if ( n > 7L * 1440L ) { n = 7L * 1440L; }
+        for ( long i = 0; i < n; ++i ) { pet_minute(hour); }
+        pet_t = now;
+        if ( pet_sleep && (pet_en >= PET_MAX) ) { pet_sleep = false; }
+        if ( (kk_ms() - pet_saved_ms) > 600000U ) { pet_saved_ms = kk_ms(); pet_save(); }
+        /* a walk is fun: every 50 steps a point */
+        long const st = today_steps();
+        if ( (pet_steps_seen < 0) || (st < pet_steps_seen) ) { pet_steps_seen = st; }
+        else if ( st > pet_steps_seen ) { pet_fun = clampi(pet_fun + (int)((st - pet_steps_seen) * 2)); pet_steps_seen = st; }
+        if ( ((pet_food < 2000) || (pet_fun < 1500)) && (hour >= 8) && (hour < 22) && ((pet_alert < 0) || (now - pet_alert >= 180)) )
+        {
+            pet_alert = now;
+            char t[48];
+            (void)snprintf(t, sizeof(t), "%s is %s", pet_name(), (pet_food < 2000) ? "hungry" : "bored");
+            add_note(t);
+            pet_save();
+        }
+    }
+}
+
+/* one of a few library animations; false when none is on the card */
+static bool pet_play(const char *const *names, int n, bool loop)
+{
+    char path[80];
+    int const start = (int)kk_rand((uint32_t)n);
+    for ( int i = 0; i < n; ++i )
+    {
+        if ( mlib_path(pet_m(), names[(start + i) % n], path, sizeof(path)) && kody_play_file(path, loop) ) { return true; }
+    }
+    return false;
+}
+
+static void pet_say(const char *t)
+{
+    (void)snprintf(pet_msg, sizeof(pet_msg), "%s", t);
+    pet_msg_until = kk_ms() + 1800U;
+}
+
+static void pet_feed(void)
+{
+    static const char *const H[] = { "eat_seed", "eat_apple", "eat_cookie", "eat_pizza", "coffee" };
+    static const char *const K[] = { "desayuno_enchufado", "escena_desayuno", "desayuno_te_mira" };
+    if ( pet_sleep ) { pet_say("Shh, asleep"); return; }
+    if ( pet_food > 9000 ) { pet_say("Full!"); kody_play(KODY_LOOKS); return; }
+    pet_food = clampi(pet_food + 3000);
+    pet_fx = 1;
+    pet_fx_until = kk_ms() + 1500U;
+    pet_say("Yum!");
+    if ( !(set_hammie ? pet_play(H, 5, false) : pet_play(K, 3, false)) ) { kody_play(KODY_PLUGGED); }
+    pet_save();
+}
+
+static void pet_playtime(void)
+{
+    static const char *const H[] = { "dance", "jump", "gaming", "party", "music", "balloons", "snake_game" };
+    static const char *const K[] = { "cargando", "parque_chiste", "tren_chiste", "camping_chiste", "azotea_chiste" };
+    if ( pet_sleep ) { pet_say("Shh, asleep"); return; }
+    if ( pet_en < 1200 ) { pet_say("Too tired..."); if ( !pet_play((const char *const[]){ "yawn" }, 1, false) ) { kody_play(KODY_WAKE); } return; }
+    pet_fun = clampi(pet_fun + 2500);
+    pet_en = clampi(pet_en - 900);
+    pet_food = clampi(pet_food - 300);
+    pet_fx = 2;
+    pet_fx_until = kk_ms() + 1500U;
+    pet_say("Fun!");
+    if ( !(set_hammie ? pet_play(H, 7, false) : pet_play(K, 5, false)) ) { kody_play(KODY_NOTICE); }
+    pet_save();
+}
+
+static void pet_bed(void)
+{
+    pet_sleep = !pet_sleep;
+    if ( pet_sleep )
+    {
+        static const char *const H[] = { "sleep" };
+        static const char *const K[] = { "bed_sleep" };
+        pet_say("Good night");
+        (void)(set_hammie ? pet_play(H, 1, true) : pet_play(K, 1, true));
+    }
+    else
+    {
+        static const char *const H[] = { "wake_bed" };
+        static const char *const K[] = { "bed_wake" };
+        kody_stop_file();
+        if ( !(set_hammie ? pet_play(H, 1, false) : pet_play(K, 1, false)) ) { kody_play(KODY_WAKE); }
+    }
+    pet_save();
+}
+
+static void pet_pet(void)
+{
+    static const char *const H[] = { "happy", "love", "shy", "wink", "laugh" };
+    static const char *const K[] = { "parque_te_mira", "playa_te_mira", "tren_te_mira", "reloj_te_mira" };
+    if ( (kk_ms() - pet_poke_ms) < 2500U ) { return; }
+    pet_poke_ms = kk_ms();
+    if ( pet_sleep ) { pet_say("Zzz..."); return; }
+    pet_fun = clampi(pet_fun + 300);
+    pet_fx = 0;
+    pet_fx_until = kk_ms() + 1500U;
+    if ( !(set_hammie ? pet_play(H, 5, false) : pet_play(K, 4, false)) ) { kody_play(KODY_LOOKS); }
+}
+
+static void pet_open(void)
+{
+    pet_tick();
+    if ( pet_sleep )
+    {
+        static const char *const H[] = { "sleep" };
+        static const char *const K[] = { "bed_sleep" };
+        (void)(set_hammie ? pet_play(H, 1, true) : pet_play(K, 1, true));
+    }
+    else if ( (pet_food < 2500) || (pet_fun < 2500) )
+    {
+        static const char *const H[] = { "sad", "cry" };
+        static const char *const K[] = { "duda" };
+        (void)(set_hammie ? pet_play(H, 2, false) : pet_play(K, 1, false));
+    }
+}
+
+static void pet_bar(int x, int y, int w, const char *lbl, int v)
+{
+    uint16_t const c = (v > 5000) ? C_OK : (v > 2000) ? C_YEL : C_RED;
+    text(&KF_CAPTION, x, y, lbl, C_MED);
+    kk_round(x, y + KF_CAPTION.cap + 6, w, 10, 5, C_OFF);
+    int const f = (int)((long)w * v / PET_MAX);
+    if ( f > 2 ) { kk_round(x, y + KF_CAPTION.cap + 6, f, 10, 5, c); }
+}
+
+#define PET_Y 100
+#define PET_BTN_Y 438
+/* ---- Kode Dot: the watch poses as a Kode Dot for Kode's phone app (ble.c) ---- */
+
+static void dot_tick(uint32_t now)
+{
+    static uint32_t last;
+    if ( (now - last) < 2000U ) { return; }
+    last = now;
+    ble_dot_set_power(board_battery(), board_charging(), board_power_in());
+    net_status_t ns;
+    net_status(&ns);
+    ble_dot_set_state(ns.wifi_up, ns.ssid, ns.ip, set_bright, sound_on());
+    /* the Store's list, so an install from Kode's app knows the watch builds */
+    static bool asked;
+    if ( !ble_dot_mode_get() || apps_loading() ) { return; }
+    static apps_item_t li[APPS_MAX];   /* 3 KB: off the main task's stack */
+    int const n = apps_list(li, APPS_MAX);
+    static uint32_t asked_at;
+    if ( (0 == n) && ns.wifi_up && (!asked || ((now - asked_at) > 30000U)) )
+    {
+        asked = true;                  /* again every 30 s: the first try can beat DNS after a join */
+        asked_at = now;
+        apps_refresh(STORE_BASE "index.txt");
+        return;
+    }
+    static char ids[APPS_MAX][24], names[APPS_MAX][24];
+    for ( int i = 0; i < n; ++i )
+    {
+        (void)snprintf(ids[i], sizeof(ids[0]), "%s", li[i].id);
+        (void)snprintf(names[i], sizeof(names[0]), "%s", li[i].name);
+    }
+    ble_dot_set_store(ids, names, n);
+}
+
+static void draw_dot(void)
+{
+    char serial[16], lastv[32], t[64];
+    unsigned cmds = 0;
+    bool listening = false;
+    ble_status_t bs;
+    ble_status(&bs);
+    ble_dot_status(serial, sizeof(serial), &cmds, lastv, sizeof(lastv), &listening);
+    bool const on = ble_dot_mode_get();
+#if CONFIG_BT_ENABLED
+    text_c(&KF_CAPTION, CX, 96, "pose as a Kode Dot for Kode's app", C_REST);
+    kk_disc(CX, 210, 74, on ? C_OK : C_OFF);
+    text_c(&KF_NAME, CX, 210 - KF_NAME.cap / 2, on ? "On" : "Off", on ? KK_BLACK : C_LIGHT);
+    text_c(&KF_BODY, CX, 300, on ? serial : "shows up as Kode Watch", on ? C_LIGHT : C_MED);
+    if ( on )
+    {
+        if ( listening ) { (void)snprintf(t, sizeof(t), "app connected  -  %u cmds", cmds); }
+        else if ( bs.connected ) { (void)snprintf(t, sizeof(t), "phone connected, app not yet"); }
+        else { (void)snprintf(t, sizeof(t), "waiting for the app"); }
+        text_c(&KF_CAPTION, CX, 340, t, listening ? C_OK : C_REST);
+        if ( lastv[0] )
+        {
+            (void)snprintf(t, sizeof(t), "last: %s", lastv);
+            text_c(&KF_CAPTION, CX, 370, t, C_REST);
+        }
+    }
+    text_c(&KF_CAPTION, CX, 420, "tap the circle to switch", C_REST);
+#else
+    (void)on; (void)bs; (void)cmds; (void)listening; (void)t;
+    text_c(&KF_BODY, CX, 200, "Bluetooth is off", C_MED);
+    text_c(&KF_CAPTION, CX, 240, "in this build", C_REST);
+#endif
+    back_bar("Kode Dot");
+}
+
+static void tap_dot(int x, int y)
+{
+    if ( (x - CX) * (x - CX) + (y - 210) * (y - 210) < 80 * 80 )
+    {
+        bool const on = !ble_dot_mode_get();
+        ble_dot_mode(on);
+        kk_best_put("os_dot", on ? 1 : 0);
+        sound_play(SND_CLICK);
+    }
+}
+
+static void draw_pet(void)
+{
+    uint32_t const now = kk_ms();
+    kody_draw(g_fb, PET_Y, now);
+    if ( pet_sleep )
+    {
+        /* night: the picture dimmed */
+        for ( int y = PET_Y; y < PET_Y + KODY_H && y < KK_H; ++y )
+        {
+            uint16_t *r = &g_fb[y * KK_W];
+            for ( int x = 0; x < KK_W; ++x ) { r[x] = (uint16_t)((r[x] >> 1) & 0x7BEF); }
+        }
+    }
+    pet_bar(20, 84, 116, "Food", pet_food);
+    pet_bar(147, 84, 116, "Fun", pet_fun);
+    pet_bar(274, 84, 116, "Energy", pet_en);
+    if ( pet_fx_until > now )
+    {
+        int const dy = (int)((1500U - (pet_fx_until - now)) / 20U);
+        int const y = 250 - dy;
+        if ( 1 == pet_fx ) { kk_disc(CX + 90, y, 14, KK_RGB(0x8B, 0x5A, 0x2B)); }
+        else if ( 2 == pet_fx ) { kf_icon(g_fb, &KI_SUN1_52, CX + 100, y, C_YEL); }
+        else { kf_icon(g_fb, &KI_HEART_40, CX + 100, y, C_RED); kf_icon(g_fb, &KI_HEART_40, CX - 110, y + 30, C_RED); }
+    }
+    if ( pet_msg_until > now ) { text_c(&KF_NAME, CX, 140, pet_msg, C_LIGHT); }
+    pill(14, PET_BTN_Y, 122, 56, "Feed", C_OK, C_SOFT);
+    pill(144, PET_BTN_Y, 122, 56, "Play", C_YEL, C_SOFT);
+    pill(274, PET_BTN_Y, 122, 56, pet_sleep ? "Wake" : "Sleep", C_BLUE, C_SOFT);
+    char t[40];
+    const char *mood = pet_sleep ? "sleeping" : (pet_food < 2000) ? "hungry" : (pet_fun < 2000) ? "bored" : (pet_en < 2000) ? "sleepy"
+                     : ((pet_food > 6000) && (pet_fun > 6000) && (pet_en > 6000)) ? "happy" : "ok";
+    (void)snprintf(t, sizeof(t), "%s - %s", pet_name(), mood);
+    back_bar(t);
+}
+
+static void tap_pet(int x, int y)
+{
+    if ( (y >= PET_BTN_Y) && (y < PET_BTN_Y + 56) )
+    {
+        if ( x < 140 ) { pet_feed(); }
+        else if ( x < 270 ) { pet_playtime(); }
+        else { pet_bed(); }
+        sound_play(SND_CLICK);
+    }
+    else if ( y > 150 ) { pet_pet(); }
+}
+
+/* ---- Mascot: the library on the card, to watch any animation ---- */
+
+EXT_RAM_BSS_ATTR static mlib_item_t ga_items[MLIB_MAX];
+static int ga_n = -1, ga_off = 0, ga_play = -1;
+static uint32_t ga_list_ms;
+#define GA_Y0 132
+#define GA_RH 52
+
+static void ga_reload(void) { ga_n = mlib_list(pet_m(), ga_items, MLIB_MAX); ga_list_ms = kk_ms(); }
+
+static void draw_gallery(void)
+{
+    uint32_t const now = kk_ms();
+    int done = 0, total = 0;
+    bool const busy = mlib_busy(&done, &total);
+    if ( (ga_n < 0) || (busy && ((now - ga_list_ms) > 3000U)) ) { ga_reload(); }
+    if ( ga_play >= 0 )
+    {
+        kody_draw(g_fb, 110, now);
+        text_c(&KF_NAME, CX, 452, ga_items[ga_play].label, C_LIGHT);
+        if ( !kody_file_playing() && !ga_items[ga_play].loop ) { ga_play = -1; }
+        back_bar(pet_name());
+        return;
+    }
+    char hdr[48];
+    int have = 0;
+    for ( int i = 0; i < ga_n; ++i ) { have += ga_items[i].have ? 1 : 0; }
+    if ( busy ) { (void)snprintf(hdr, sizeof(hdr), "Downloading %d / %d", done, total); }
+    else if ( ga_n <= 0 ) { (void)snprintf(hdr, sizeof(hdr), "%s", mlib_error()[0] ? mlib_error() : "Tap Sync to download"); }
+    else { (void)snprintf(hdr, sizeof(hdr), "%d animations on the card", have); }
+    text(&KF_CAPTION, 24, 88, hdr, C_MED);
+    pill(KK_W - 120, 80, 100, 40, busy ? "..." : "Sync", busy ? C_OFF : C_BLUE, C_SOFT);
+    for ( int r = 0; r < 7; ++r )
+    {
+        int const i = ga_off + r;
+        if ( i >= ga_n ) { break; }
+        int const y = GA_Y0 + r * GA_RH;
+        kk_round(18, y, KK_W - 36, GA_RH - 6, 18, C_ROW);
+        text(&KF_BODY, 36, y + (GA_RH - 6 - KF_BODY.cap) / 2, ga_items[i].label, ga_items[i].have ? C_LIGHT : C_REST);
+        text(&KF_CAPTION, KK_W - 36 - kf_width(&KF_CAPTION, ga_items[i].cat), y + (GA_RH - 6 - KF_CAPTION.cap) / 2, ga_items[i].cat, C_MED);
+    }
+    back_bar(set_hammie ? "Hammie" : "Kody");
+}
+
+static void tap_gallery(int x, int y)
+{
+    if ( ga_play >= 0 ) { kody_stop_file(); ga_play = -1; return; }
+    if ( (y >= 76) && (y < 126) && (x > KK_W - 130) ) { (void)mlib_sync(pet_m()); sound_play(SND_CLICK); return; }
+    int const r = (y - GA_Y0) / GA_RH;
+    if ( (y < GA_Y0) || (r < 0) || (r >= 7) ) { return; }
+    int const i = ga_off + r;
+    if ( (i >= ga_n) || !ga_items[i].have ) { return; }
+    char path[80];
+    if ( mlib_path(pet_m(), ga_items[i].name, path, sizeof(path)) && kody_play_file(path, ga_items[i].loop) ) { ga_play = i; }
+    sound_play(SND_CLICK);
+}
+
 static void draw_app(void)
 {
     switch ( app )
     {
     case A_NOTIF: draw_notif(); break;
-    case A_TIMER: draw_timer(); break;
+    case A_TIMER: draw_clock(); break;
     case A_HOME: draw_home(); break;
 #if CONFIG_BT_ENABLED
     case A_PHONE: draw_phone(); break;
@@ -2656,12 +3737,17 @@ static void draw_app(void)
     case A_FOLDER: draw_folder(); break;
     case A_SET: draw_settings(); break;
     case A_STEPS: draw_steps(); break;
-    case A_ALARM: draw_alarm(); break;
+    case A_ALARM: draw_clock(); break;
     case A_CAL: draw_cal(); break;
     case A_MUSIC: draw_music(); break;
     case A_FINDPH: draw_findph(); break;
     case A_SLEEP: draw_sleep(); break;
     case A_BATT: draw_batt(); break;
+    case A_DESK: draw_desk(); break;
+    case A_PET: draw_pet(); break;
+    case A_GALLERY: draw_gallery(); break;
+    case A_BIOS: draw_bios(); break;
+    case A_DOT: draw_dot(); break;
     case A_WIFI:
         wifi_ui_draw();
         if ( !wifi_ui_modal() ) { back_bar("Wi-Fi"); }
@@ -2675,7 +3761,7 @@ static void tap_app(int x, int y, uint32_t now)
     switch ( app )
     {
     case A_NOTIF: tap_notif(x, y); break;
-    case A_TIMER: tap_timer(x, y); break;
+    case A_TIMER: tap_clock(x, y); break;
     case A_HOME: tap_home(x, y); break;
 #if CONFIG_BT_ENABLED
     case A_PHONE: tap_phone(x, y, now); break;
@@ -2684,10 +3770,15 @@ static void tap_app(int x, int y, uint32_t now)
     case A_FILES: tap_files(x, y, now); break;
     case A_FOLDER: tap_folder(x, y); break;
     case A_SET: tap_settings(x, y); break;
-    case A_ALARM: tap_alarm(x, y); break;
+    case A_ALARM: tap_clock(x, y); break;
     case A_CAL: tap_cal(x, y); break;
     case A_MUSIC: tap_music(x, y); break;
     case A_FINDPH: tap_findph(x, y); break;
+    case A_DESK: tap_desk(x, y); break;
+    case A_PET: tap_pet(x, y); break;
+    case A_GALLERY: tap_gallery(x, y); break;
+    case A_BIOS: tap_bios(x, y); break;
+    case A_DOT: tap_dot(x, y); break;
     case A_WIFI: wifi_ui_tap(x, y); break;
     default: break;
     }
@@ -2714,6 +3805,7 @@ static void back(void)
     {
         if ( (A_WIFI == app) && wifi_ui_modal() ) { wifi_ui_back(); }
         else if ( (A_NOTIF == app) && (note_open >= 0) ) { note_open = -1; }
+        else if ( (A_DESK == app) || (A_DOT == app) ) { open_app(A_FOLDER); }
         else if ( A_INFO == app ) { open_app(A_SET); }
         else { view = V_APPS; }
     }
@@ -2774,6 +3866,27 @@ static void on_gesture(int g, int x, int y, uint32_t now)
             if ( st_off < 0 ) { st_off = 0; }
             st_rm = -1;
         }
+        else if ( (A_GALLERY == app) && (ga_play < 0) && ((G_UP == g) || (G_DOWN == g)) )
+        {
+            ga_off += (G_UP == g) ? 5 : -5;
+            if ( ga_off > ga_n - 7 ) { ga_off = ga_n - 7; }
+            if ( ga_off < 0 ) { ga_off = 0; }
+        }
+        else if ( (A_TIMER == app) && (G_LEFT == g) ) { ck_tab = (ck_tab + 1) % CK_N; }
+        else if ( (A_TIMER == app) && (G_RIGHT == g) && (ck_tab > 0) ) { --ck_tab; }
+        else if ( (A_BIOS == app) && (G_TAP != g) )   /* BIOS helper: only the back bar leaves */
+        {
+            int const bst = bios_state();
+            if ( ((G_LEFT == g) || (G_RIGHT == g)) && !bi_manual && ((SC_IDLE == bst) || ((SC_DONE == bst) && !bios_player()->rearm_wait)) && (bios_profiles() > 1) )
+            {
+                int const pn = bios_profiles();
+                bios_select((bios_profile() + ((G_LEFT == g) ? 1 : pn - 1)) % pn);
+                bios_stop();
+                kk_best_put("bi_prof", bios_profile());
+                sound_play(SND_CLICK);
+            }
+        }
+        else if ( (A_DESK == app) && (G_TAP != g) ) { }   /* Desktop: swipes move the cursor; the back bar leaves */
         else if ( G_RIGHT == g ) { back(); }
         else if ( G_TAP == g )
         {
@@ -2795,6 +3908,13 @@ void app_main(void)
     rlog_init();
     crash_init();
     fs_init();
+    ble_dot_mode(1 == kk_best_get("os_dot"));   /* before the stack is up: it advertises as chosen from the start */
+    {
+        static const char *names[A_N];
+        int k = 0;
+        for ( int a = 0; a < A_N; ++a ) { if ( (A_INFO != a) && (A_FOLDER != a) ) { names[k++] = APPS[a].name; } }
+        ble_dot_set_apps(names, k);   /* Kode's app lists them as the "Dot's" apps; app_run opens one */
+    }
     ble_init();
     (void)esp_task_wdt_add(NULL);
     {
@@ -2820,8 +3940,9 @@ void app_main(void)
             ++fps_n;
             if ( (now - fps_at) >= 10000U )
             {
-                ESP_LOGI("os", "fps %lu, internal free %u", (unsigned long)(fps_n * 1000U / (now - fps_at)),
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                ESP_LOGI("os", "fps %lu, internal free %u (big %u), psram free %u (big %u)", (unsigned long)(fps_n * 1000U / (now - fps_at)),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
                 fps_at = now;
                 fps_n = 0;
             }
@@ -2833,6 +3954,7 @@ void app_main(void)
         alarm_tick(now);
         sl_tick(now);
         bt_tick(now);
+        dot_tick(now);
         fs_tick();
         if ( app_get_id[0] && !apps_loading() )
         {
@@ -2868,6 +3990,18 @@ void app_main(void)
             else if ( !good && (now > 180000U) && ota_is_pending() ) { ESP_LOGW("os", "update never reached the hub: rolling back"); esp_restart(); }
         }
         send_status(now);
+        if ( ddesk_running() )
+        {
+            static uint32_t dd_at;
+            if ( now - dd_at >= 1000U )
+            {
+                dd_at = now;
+                net_status_t ns;
+                net_status(&ns);
+                ddesk_net(ns.wifi_up, ns.ip, ns.ssid, 0);
+                ddesk_battery(battery, charging);
+            }
+        }
 
         /* touch */
         int tx = 0, ty = 0;
@@ -2903,6 +4037,10 @@ void app_main(void)
         }
         else if ( down )
         {
+            if ( !swallow && (V_APP == view) && (A_DESK == app) && ddesk_running() && (sy >= BAR_FOOT) )
+            {
+                ddesk_move((tx - lx) * 2, (ty - ly) * 2);   /* the glass as a touchpad */
+            }
             lx = tx;
             ly = ty;
             last_input = now;
@@ -2952,10 +4090,23 @@ void app_main(void)
         /* buttons: TOP is home (or the apps from the face), BOT is back */
         static uint32_t top_down_at;
         static bool top_held, top_long;
-        if ( kk_pressed(KK_TOP) ) { top_down_at = now; top_held = true; top_long = false; }
-        if ( top_held && !top_long && ((now - top_down_at) >= 600U) && !launching )
+        static int view_before_cc = -1;
+        if ( kk_pressed(KK_TOP) ) { top_down_at = now; top_held = true; top_long = false; view_before_cc = -1; }
+        /* BOOT held + Power pressed: a screenshot of what was on screen (not the control centre) */
+        bool snap_bot = false;
+        if ( top_held && kk_pressed(KK_BOT) )
+        {
+            snap_bot = true;
+            top_long = true;              /* the BOOT release does nothing */
+            if ( view_before_cc >= 0 ) { view = view_before_cc; view_before_cc = -1; }
+            wake();
+            snap_req = true;
+            snap_req_at = now;
+        }
+        if ( top_held && !top_long && ((now - top_down_at) >= 600U) && !launching && !BI_LOCK() )
         {
             top_long = true;              /* held: the control centre, at once */
+            view_before_cc = view;
             find_until = 0;
             wake();
             view = V_CC;
@@ -2966,8 +4117,9 @@ void app_main(void)
             top_held = false;
             if ( !top_long ) { p_top = true; }
         }
-        bool const p_bot = kk_pressed(KK_BOT) || rem_bot;
+        bool p_bot = (kk_pressed(KK_BOT) && !snap_bot) || rem_bot;
         rem_top = rem_bot = false;
+        if ( BI_LOCK() && !(al_ring_until > now) ) { if ( p_top || p_bot ) { wake(); } p_top = p_bot = false; }
         if ( (p_top || p_bot) && (al_ring_until > now) )
         {
             alarm_stop(p_top);
@@ -2987,6 +4139,30 @@ void app_main(void)
                 }
                 else { back(); }
             }
+        }
+
+        /* BIOS helper: play the profile; leaving the app gives USB back to the console */
+        if ( BI_LOCK() )
+        {
+            /* an "arm plug" profile arms by itself when USB power comes in (the watch plugged into a PC),
+             * once per plug-in; opening the app while already on power arms nothing */
+            int const bst = bios_state();
+            if ( docked && !bi_dock_last && (SC_IDLE == bst) && !bi_manual && bios_arm_plug() && !bios_errors() )
+            {
+                if ( bi_kb() ) { bios_start(now); }
+            }
+            bi_dock_last = docked;
+        }
+        if ( hidkb_active() )
+        {
+            if ( BI_LOCK() )
+            {
+                bios_tick(now);
+                unsigned const ev = bios_take_events();
+                if ( ev & BIOS_EV_START ) { kody_play(KODY_NOTICE); }
+                if ( ev & (BIOS_EV_BEEP | BIOS_EV_ARMED | BIOS_EV_DONE) ) { sound_play(SND_CLICK); }
+            }
+            else { bios_stop(); hidkb_stop(); }
         }
 
         maybe_rest(now);
@@ -3068,6 +4244,7 @@ void app_main(void)
         default: draw_app(); break;
         }
         if ( (banner_until > now) && (nnotes > 0) ) { draw_banner(); }
+        if ( (snap_msg_until > now) && !snap_req ) { kk_round(40, KK_H - 120, KK_W - 80, 64, 32, C_ROW); text_c(&KF_NAME, CX, KK_H - 88 - KF_NAME.cap / 2, snap_msg, C_LIGHT); }
         kk_end();
     }
 }

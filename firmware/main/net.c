@@ -36,7 +36,7 @@ EXT_RAM_BSS_ATTR static uint8_t s_bin[8192];
 static size_t s_bin_n;
 static bool s_bin_on;
 
-#define DEFAULT_URL "wss://hub.example.com/ws-dev"
+#define DEFAULT_URL "wss://hub.example.com/oud/ws-dev"
 #define MAX_APS 16
 
 static char s_ssid[33], s_pass[65], s_key[64], s_url[128];
@@ -62,6 +62,8 @@ static esp_websocket_client_handle_t s_ws;
 static volatile bool s_wifi_up, s_scanning, s_scan_done;
 static net_rx_fn s_rx;
 static net_ap_t s_aps[MAX_APS];
+static void sta_config(wifi_config_t *wc);
+static int s_ssid_ch;   /* channel the last scan saw our network on, 0 = not seen */
 static int s_naps;
 
 static void set_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -194,7 +196,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 if ( s_rx )
                 {
                     char note[96];
-                    int const k = snprintf(note, sizeof(note), "notify Pair code %.3s %.3s: enter it at hub.example.com/pair", s_pair, s_pair + 3);
+                    int const k = snprintf(note, sizeof(note), "notify Pair code %.3s %.3s: enter it at hub.example.com/oud/pair", s_pair, s_pair + 3);
                     s_rx(note, (size_t)k);
                 }
             }
@@ -281,6 +283,12 @@ bool net_send_bin(const void *data, size_t len)
     return esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len, pdMS_TO_TICKS(1000)) >= 0;
 }
 
+bool net_send_bin_wait(const void *data, size_t len, int ms)
+{
+    if ( (NULL == s_ws) || s_pairing || !esp_websocket_client_is_connected(s_ws) ) { return false; }
+    return esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len, pdMS_TO_TICKS(ms)) >= 0;
+}
+
 bool net_hub_up(void) { return s_ws && !s_pairing && esp_websocket_client_is_connected(s_ws); }
 
 void net_rest(bool resting)
@@ -291,7 +299,7 @@ void net_rest(bool resting)
 void net_low_latency(bool on)
 {
     /* Modem sleep holds frames until the AP's next beacon: up to a few hundred
-     * ms, longer than the RC car's 300 ms failsafe. */
+     * ms, too slow for live control. */
     esp_err_t const e = esp_wifi_set_ps(on ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
     ESP_LOGI(TAG, "power save %s: %s", on ? "off" : "min", esp_err_to_name(e));
 }
@@ -337,7 +345,21 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
         switch ( d->reason )
         {
-        case WIFI_REASON_NO_AP_FOUND: set_err("NETWORK NOT FOUND"); break;
+        case WIFI_REASON_NO_AP_FOUND:
+        {
+            /* what the last scan knew of it, so the screen says why */
+            static const char *const AUTH[] = { "OPEN", "WEP", "WPA", "WPA2", "WPA/2", "ENT", "WPA3", "W2/W3", "WAPI", "OWE" };
+            int a = -1;
+            for ( int i = 0; i < s_naps; ++i ) { if ( 0 == strcmp(s_aps[i].ssid, s_ssid) ) { a = i; } }
+            if ( a >= 0 )
+            {
+                set_err("NOT FOUND CH%d %s %ddB", s_aps[a].ch, (s_aps[a].auth < 10) ? AUTH[s_aps[a].auth] : "?", s_aps[a].rssi);
+            }
+            else if ( s_ssid_ch ) { set_err("NOT FOUND (CH %d)", s_ssid_ch); }
+            else { set_err("NETWORK NOT FOUND"); }
+        }
+            ESP_LOGW(TAG, "no AP found: %s, last scan ch %d", s_ssid, s_ssid_ch);
+            break;
         case WIFI_REASON_AUTH_FAIL:
         case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
         case WIFI_REASON_HANDSHAKE_TIMEOUT: set_err("WRONG PASSWORD?"); break;
@@ -360,7 +382,18 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             s_scanning = false;
             s_scan_done = true;
         }
-        if ( !s_scanning && s_ssid[0] ) { (void)esp_wifi_connect(); }
+        if ( !s_scanning && s_ssid[0] )
+        {
+            /* not found with the AP pinned: every other try searches all channels for any AP
+             * of that name (an office network may answer a free search, or list another AP) */
+            if ( (WIFI_REASON_NO_AP_FOUND == d->reason) || (WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY == d->reason) )
+            {
+                wifi_config_t wc = { 0 };
+                sta_config(&wc);
+                (void)esp_wifi_set_config(WIFI_IF_STA, &wc);
+            }
+            (void)esp_wifi_connect();
+        }
     }
     else if ( (WIFI_EVENT == base) && (WIFI_EVENT_SCAN_DONE == id) )
     {
@@ -371,8 +404,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         int best = -1, best_rssi = -1000;
         if ( recs && (ESP_OK == esp_wifi_scan_get_ap_records(&n, recs)) )
         {
+            s_ssid_ch = 0;
             for ( int i = 0; i < n; ++i )   /* the strongest saved network in range */
             {
+                if ( s_ssid[0] && (0 == strcmp((const char *)recs[i].ssid, s_ssid)) ) { s_ssid_ch = recs[i].primary; }
                 int const k = known_find((const char *)recs[i].ssid);
                 if ( (k >= 0) && (recs[i].rssi > best_rssi) ) { best = k; best_rssi = recs[i].rssi; }
             }
@@ -384,13 +419,22 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 while ( (j < s_naps) && strcmp(s_aps[j].ssid, ss) ) { ++j; }
                 if ( j < s_naps )
                 {
-                    if ( recs[i].rssi > s_aps[j].rssi ) { s_aps[j].rssi = recs[i].rssi; }
+                    if ( recs[i].rssi > s_aps[j].rssi )
+                    {
+                        s_aps[j].rssi = recs[i].rssi;
+                        s_aps[j].ch = recs[i].primary;
+                        memcpy(s_aps[j].bssid, recs[i].bssid, 6);
+                        s_aps[j].auth = (uint8_t)recs[i].authmode;
+                    }
                     continue;
                 }
                 if ( s_naps == MAX_APS ) { continue; }
                 (void)snprintf(s_aps[s_naps].ssid, sizeof(s_aps[0].ssid), "%s", ss);
                 s_aps[s_naps].rssi = recs[i].rssi;
                 s_aps[s_naps].open = (WIFI_AUTH_OPEN == recs[i].authmode);
+                s_aps[s_naps].ch = recs[i].primary;
+                memcpy(s_aps[s_naps].bssid, recs[i].bssid, 6);
+                s_aps[s_naps].auth = (uint8_t)recs[i].authmode;
                 ++s_naps;
             }
             /* strongest first */
@@ -418,10 +462,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             (void)snprintf(s_pass, sizeof(s_pass), "%s", s_known[best].pass);
             s_err[0] = '\0';
             wifi_config_t wc = { 0 };
-            (void)snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", s_ssid);
-            (void)snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", s_pass);
-            wc.sta.threshold.authmode = ('\0' == s_pass[0]) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-            wc.sta.pmf_cfg.capable = true;
+            sta_config(&wc);
             (void)esp_wifi_set_config(WIFI_IF_STA, &wc);
         }
         if ( s_ssid[0] && !s_wifi_up ) { (void)esp_wifi_connect(); }
@@ -439,6 +480,38 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+/* Joining: scan every channel (the fast scan stops at the first hit and skips
+ * channels it may only listen on), strongest AP of that name first. */
+static void sta_config(wifi_config_t *wc)
+{
+    /* the driver's fields need no NUL: a 32-char SSID or 64-char key fills them exactly */
+    memcpy(wc->sta.ssid, s_ssid, strnlen(s_ssid, sizeof(wc->sta.ssid)));
+    memcpy(wc->sta.password, s_pass, strnlen(s_pass, sizeof(wc->sta.password)));
+    /* the lowest bar a password allows: an older router on WPA (TKIP) is joined too */
+    wc->sta.threshold.authmode = ('\0' == s_pass[0]) ? WIFI_AUTH_OPEN : WIFI_AUTH_WEP;
+    wc->sta.pmf_cfg.capable = true;
+    wc->sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wc->sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    /* seen in the last scan: straight to that AP on its channel, no second search
+     * (a network the scan lists but the join scan misses said NETWORK NOT FOUND) */
+    if ( s_fail & 1 )
+    {
+        ESP_LOGI(TAG, "join %s: free search, all channels (try %d)", s_ssid, s_fail);
+        return;
+    }
+    for ( int i = 0; i < s_naps; ++i )
+    {
+        if ( 0 == strcmp(s_aps[i].ssid, s_ssid) )
+        {
+            wc->sta.channel = s_aps[i].ch;
+            memcpy(wc->sta.bssid, s_aps[i].bssid, 6);
+            wc->sta.bssid_set = true;
+            ESP_LOGI(TAG, "join %s on ch %d, auth %d, %d dBm", s_ssid, s_aps[i].ch, s_aps[i].auth, s_aps[i].rssi);
+            break;
+        }
+    }
+}
+
 static void wifi_apply(void)
 {
     ws_stop();
@@ -448,10 +521,7 @@ static void wifi_apply(void)
     if ( '\0' == s_ssid[0] ) { return; }
     ESP_LOGI(TAG, "join %s (password %u chars)", s_ssid, (unsigned)strlen(s_pass));
     wifi_config_t wc = { 0 };
-    (void)snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", s_ssid);
-    (void)snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", s_pass);
-    wc.sta.threshold.authmode = ('\0' == s_pass[0]) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    wc.sta.pmf_cfg.capable = true;
+    sta_config(&wc);
     (void)esp_wifi_set_config(WIFI_IF_STA, &wc);
     (void)esp_wifi_connect();
 }
@@ -468,6 +538,9 @@ void net_init(net_rx_fn rx)
     ESP_ERROR_CHECK(esp_wifi_init(&wic));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    /* NL: channels 1-13 (world-safe mode only listens on 12/13: the network shows in a scan,
+     * the join says NETWORK NOT FOUND). 802.11d on: follow the AP's country when abroad. */
+    if ( ESP_OK != esp_wifi_set_country_code("NL", true) ) { ESP_LOGW(TAG, "country code not set"); }
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_wifi_start());     /* always on, so the Wi-Fi screen can scan */

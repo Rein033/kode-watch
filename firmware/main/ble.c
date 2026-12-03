@@ -28,18 +28,37 @@ void ble_music(int cmd) { (void)cmd; }
 void ble_notif_action(uint32_t uid, bool positive) { (void)uid; (void)positive; }
 void ble_forget(void) {}
 void ble_stop(void) {}
+void ble_dot_mode(bool on) { (void)on; }
+bool fhn_line(const char *line, char *out, size_t cap) { (void)line; (void)out; (void)cap; return false; }
+bool ble_dot_mode_get(void) { return false; }
+void ble_dot_set_state(bool wifi_up, const char *ssid, const char *ip, int bright, bool sound_on)
+{
+    (void)wifi_up; (void)ssid; (void)ip; (void)bright; (void)sound_on;
+}
+void ble_dot_set_apps(const char *const *names, int n) { (void)names; (void)n; }
+void ble_dot_set_power(int pct, bool charging, bool vbus) { (void)pct; (void)charging; (void)vbus; }
+void ble_dot_status(char *serial, int scap, unsigned *cmds, char *last, int lcap, bool *listening)
+{
+    if ( scap > 0 ) { serial[0] = 0; }
+    if ( lcap > 0 ) { last[0] = 0; }
+    *cmds = 0;
+    *listening = false;
+}
 #else
 #include "ble.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "driver/usb_serial_jtag.h"
 #include "host/ble_hs.h"
 #include "host/ble_store.h"
 #include "host/util/util.h"
@@ -49,6 +68,8 @@ void ble_stop(void) {}
 #include "services/gatt/ble_svc_gatt.h"
 #include "esp_central.h"
 #include "esp_coexist.h"
+#include "esp_mac.h"
+#include <time.h>
 
 #define TAG "ble"
 
@@ -72,6 +93,57 @@ static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_pk_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own;
 static uint16_t h_ns, h_cp, h_ds, h_rc, h_eu, h_ct, h_name;
+
+/* posing as a Kode Dot (see "posing as a Kode Dot" below) */
+#define DOT_KODEOS_VER "0.1.5"   /* what `info` says kodeOS is: the release Kode's app knows */
+
+#define KODE_UUID(n) BLE_UUID128_INIT(0x61, 0x3a, 0x5f, 0x9b, 0x0e, 0x7c, 0xd1, 0xa2, \
+                                      0x53, 0x4f, (n), 0x00, 0x45, 0x44, 0x4f, 0x4b)
+static const ble_uuid128_t U_KSVC = KODE_UUID(0x01);
+static const ble_uuid128_t U_KRX = KODE_UUID(0x02);
+static const ble_uuid128_t U_KTX = KODE_UUID(0x03);
+static const ble_uuid128_t U_KMIR = KODE_UUID(0x04);
+
+static volatile bool s_dot;
+static char s_serial[16] = "KODE-DOT";
+static uint8_t s_mac[6];
+static volatile int s_bpct = -1;
+static volatile bool s_bchg, s_bvbus;
+static uint16_t h_ktx, h_kmir;
+static volatile bool s_ksub;
+static uint16_t s_mtu = 23;
+EXT_RAM_BSS_ATTR static char s_kline[240];
+static int s_klen;
+static bool s_kdrop;
+#define KQ 4
+EXT_RAM_BSS_ATTR static char s_kq[KQ][240];
+static unsigned s_kqh, s_kqt;
+static struct ble_npl_event s_kev;
+/* who asked: the answer goes back the same way (the Kode app talks over Bluetooth or the cable) */
+static bool s_kser;
+static SemaphoreHandle_t s_kmx;
+static unsigned s_kcmds;
+static char s_klast[32];
+static volatile bool s_wup, s_snd = true;
+static char s_ssid[33], s_ip[16];
+static volatile int s_bright = 80;
+#define DOT_APPS 40
+static const char *s_apps[DOT_APPS];
+static int s_napps;
+/* the hub's watch apps, for install: a Dot app of the same name is put on as its watch build */
+static char s_store_id[16][24], s_store_name[16][24];
+static int s_nstore;
+/* install src=terminal: the image streams in raw after >|ready; it is counted, not kept */
+static uint32_t s_raw_left, s_raw_chunk;
+static bool s_raw_ser;
+static char s_raw_get[32];
+static char s_raw_name[40];
+static uint8_t s_raw_head[128];
+static uint32_t s_raw_got;
+#define KOUT 8192
+EXT_RAM_BSS_ATTR static char s_kout[KOUT];
+static unsigned s_koh, s_kot;
+static void kpump(void);
 
 #define NCALL 4
 static uint32_t s_calls[NCALL];
@@ -464,6 +536,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnect 0x%x", ev->disconnect.reason);
         (void)peer_delete(ev->disconnect.conn.conn_handle);
+        s_ksub = false;
+        s_klen = 0;
+        s_mtu = 23;
+        s_kot = s_koh;
         forget_conn();
         count_bonds();
         adv();
@@ -518,6 +594,18 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         }
         return 0;
 
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if ( ev->subscribe.attr_handle == h_ktx ) { s_ksub = ev->subscribe.cur_notify; ESP_LOGI(TAG, "dot console %s", s_ksub ? "on" : "off"); }
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        if ( ev->notify_tx.attr_handle == h_ktx ) { kpump(); }
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        s_mtu = ev->mtu.value;
+        return 0;
+
     case BLE_GAP_EVENT_NOTIFY_RX:
     {
         uint8_t b[256];
@@ -536,6 +624,511 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     }
 }
 
+
+/* ---- posing as a Kode Dot ---------------------------------------------------
+ * kode-sdk's kdrv_ble.c and console_ao.c, as far as a phone app sees them: the
+ * console service 4b4f4445-0001-4f53-a2d1-7c0e9b5f3a61 with RX (write) 0002,
+ * TX (notify) 0003 and the mirror (notify) 0004; the advert carries the
+ * service's UUID and the scan response the serial; the console takes text
+ * lines and answers records ">|k=v ...", then ">ok" or ">err code=N msg=w". */
+
+
+static const char ALPHA32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** @brief The serial a Dot with this radio's MAC would have (khal_identity: Crockford base32 + Luhn mod 32). */
+static void dot_serial(void)
+{
+    (void)esp_read_mac(s_mac, ESP_MAC_BT);
+    uint64_t v = 0;
+    for ( int i = 0; i < 6; ++i ) { v = (v << 8) | s_mac[i]; }
+    uint8_t sym[10];
+    memcpy(s_serial, "KODE", 4);
+    for ( int i = 0; i < 10; ++i )
+    {
+        sym[i] = (uint8_t)((v >> (50 - (i + 1) * 5)) & 31U);
+        s_serial[4 + i] = ALPHA32[sym[i]];
+    }
+    uint32_t sum = 0, factor = 2;
+    for ( int k = 10; k > 0; --k )
+    {
+        uint32_t const p = factor * sym[k - 1];
+        sum += p / 32U + p % 32U;
+        factor = (2U == factor) ? 1U : 2U;
+    }
+    s_serial[14] = ALPHA32[(32U - sum % 32U) % 32U];
+    s_serial[15] = 0;
+}
+
+
+static void ksend(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ksend(const char *fmt, ...)
+{
+    char line[244];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if ( n < 0 ) { return; }
+    if ( n > (int)sizeof(line) - 2 ) { n = (int)sizeof(line) - 2; }
+    if ( 0 != strcmp(line, ">|ack") ) { ESP_LOGI(TAG, "dot >> %s", line); }   /* 900 acks would flood the port */
+    line[n++] = '\n';
+    if ( s_kser )
+    {
+        (void)usb_serial_jtag_write_bytes(line, (size_t)n, pdMS_TO_TICKS(50));
+        return;
+    }
+    if ( (BLE_HS_CONN_HANDLE_NONE == s_conn) || !s_ksub ) { return; }
+    /* into the outbox: a long answer (app_list) outruns NimBLE's buffers, so it goes out as they free up */
+    if ( (KOUT - (s_koh - s_kot)) < (unsigned)n ) { ESP_LOGW(TAG, "dot: outbox full, line dropped"); return; }
+    for ( int i = 0; i < n; ++i ) { s_kout[(s_koh + (unsigned)i) % KOUT] = line[i]; }
+    s_koh += (unsigned)n;
+    kpump();
+}
+
+/** @brief Host task: send what the outbox holds while NimBLE has buffers; NOTIFY_TX calls again. */
+static void kpump(void)
+{
+    /* notify_custom raises NOTIFY_TX right away, which calls here again: without this guard
+     * every chunk of a long answer went one call deeper until nimble_host overflowed its stack */
+    static bool s_in;
+    if ( s_in ) { return; }
+    if ( (BLE_HS_CONN_HANDLE_NONE == s_conn) || !s_ksub ) { s_kot = s_koh; return; }
+    s_in = true;
+    int const chunk = (s_mtu > 3) ? (s_mtu - 3) : 20;
+    uint8_t b[256];
+    while ( s_kot != s_koh )
+    {
+        unsigned avail = s_koh - s_kot;
+        unsigned k = (avail < (unsigned)chunk) ? avail : (unsigned)chunk;
+        if ( k > sizeof(b) ) { k = sizeof(b); }
+        for ( unsigned i = 0; i < k; ++i ) { b[i] = (uint8_t)s_kout[(s_kot + i) % KOUT]; }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(b, (uint16_t)k);
+        if ( NULL == om ) { break; }                        /* no buffer now: NOTIFY_TX brings us back */
+        if ( 0 != ble_gatts_notify_custom(s_conn, h_ktx, om) ) { break; }
+        s_kot += k;
+    }
+    s_in = false;
+}
+
+/** @brief A key's value on a console line: `key=word` or `key="quoted"`. */
+static bool karg(const char *line, const char *key, char *out, int cap)
+{
+    size_t const kl = strlen(key);
+    for ( const char *p = line; (p = strstr(p, key)) != NULL; ++p )
+    {
+        if ( ((p != line) && (' ' != p[-1])) || ('=' != p[kl]) ) { continue; }
+        p += kl + 1;
+        int n = 0;
+        if ( '"' == *p )
+        {
+            ++p;
+            while ( *p && ('"' != *p) && (n < cap - 1) ) { out[n++] = *p++; }
+        }
+        else
+        {
+            while ( *p && (' ' != *p) && (n < cap - 1) ) { out[n++] = *p++; }
+        }
+        out[n] = 0;
+        return true;
+    }
+    return false;
+}
+
+/** @brief A name to compare: lower case letters and digits, without a leading kode/kw. */
+static void knorm(const char *in, char *out, int cap)
+{
+    int n = 0;
+    for ( ; *in && (n < cap - 1); ++in )
+    {
+        char c = *in;
+        if ( (c >= 'A') && (c <= 'Z') ) { c = (char)(c - 'A' + 'a'); }
+        if ( ((c >= 'a') && (c <= 'z')) || ((c >= '0') && (c <= '9')) ) { out[n++] = c; }
+    }
+    out[n] = 0;
+    const char *t = out;
+    if ( 0 == strncmp(t, "kode", 4) && t[4] ) { t += 4; }
+    else if ( 0 == strncmp(t, "kw", 2) && t[2] ) { t += 2; }
+    if ( t != out ) { memmove(out, t, strlen(t) + 1); }
+}
+
+/**
+ * @brief install: a Dot app cannot run here (P4 RISC-V, this is an S3), so a name the
+ * watch knows is put on as the watch's own build: a hub Store app is fetched, a built-in
+ * one opened. The image is still taken in (>|ready, >|ack per 4096) so the app finishes.
+ */
+static void kinstall(const char *line)
+{
+    char src[16] = "", dst[12] = "", size[16] = "", name[40] = "";
+    (void)karg(line, "src", src, sizeof(src));
+    (void)karg(line, "dst", dst, sizeof(dst));
+    (void)karg(line, "size", size, sizeof(size));
+    (void)karg(line, "name", name, sizeof(name));
+    if ( 0 != strcmp(src, "terminal") ) { ksend(">err code=5 msg=src"); return; }
+    if ( 0 != strcmp(dst, "app") ) { ksend(">err code=5 msg=dst"); return; }
+    uint32_t const n = (uint32_t)strtoul(size, NULL, 10);
+    if ( 0U == n ) { ksend(">err code=2 msg=size"); return; }
+    (void)snprintf(s_raw_name, sizeof(s_raw_name), "%s", name);
+    ESP_LOGI(TAG, "dot: install '%s', %lu bytes", name, (unsigned long)n);
+    s_raw_ser = s_kser;
+    s_raw_chunk = 0;
+    s_raw_got = 0;
+    s_raw_left = n;
+    ksend(">|ready chunk=4096");
+}
+
+/** @brief Find the watch build of @p name: sets s_raw_get, "" when there is none. */
+static void kmatch(const char *name)
+{
+    char want[40], have[40];
+    knorm(name, want, sizeof(want));
+    s_raw_get[0] = 0;
+    for ( int i = 0; want[0] && !s_raw_get[0] && (i < s_nstore); ++i )
+    {
+        knorm(s_store_id[i], have, sizeof(have));
+        bool hit = (0 == strcmp(have, want));
+        knorm(s_store_name[i], have, sizeof(have));
+        hit = hit || (0 == strcmp(have, want));
+        if ( hit ) { (void)snprintf(s_raw_get, sizeof(s_raw_get), "get %s", s_store_id[i]); }
+    }
+    for ( int a = 0; want[0] && !s_raw_get[0] && (a < s_napps); ++a )
+    {
+        if ( NULL == s_apps[a] ) { continue; }
+        knorm(s_apps[a], have, sizeof(have));
+        if ( 0 == strcmp(have, want) ) { (void)snprintf(s_raw_get, sizeof(s_raw_get), "open %s", s_apps[a]); }
+    }
+}
+
+/** @brief Raw image bytes after >|ready. @return how many it took (0: not streaming). */
+static int kraw(const uint8_t *d, int n, bool ser)
+{
+    if ( (0U == s_raw_left) || (ser != s_raw_ser) ) { return 0; }
+    uint32_t take = ((uint32_t)n < s_raw_left) ? (uint32_t)n : s_raw_left;
+    uint32_t const room = 4096U - s_raw_chunk;
+    if ( take > room ) { take = room; }
+    for ( uint32_t q = 0; (q < take) && (s_raw_got + q < sizeof(s_raw_head)); ++q ) { s_raw_head[s_raw_got + q] = d[q]; }
+    s_raw_got += take;
+    s_raw_left -= take;
+    s_raw_chunk += take;
+    bool const s = s_kser;
+    s_kser = ser;
+    if ( 0U == s_raw_left )
+    {
+        /* no name= from the app: the image says it (esp_app_desc_t.project_name, file offset 0x50) */
+        if ( !s_raw_name[0] && (s_raw_got >= 0x70U) && (0xE9 == s_raw_head[0]) )
+        {
+            (void)snprintf(s_raw_name, sizeof(s_raw_name), "%.32s", (const char *)&s_raw_head[0x50]);
+        }
+        kmatch(s_raw_name);
+        if ( s_raw_get[0] )
+        {
+            ESP_LOGI(TAG, "dot: install '%s' -> %s", s_raw_name, s_raw_get);
+            push_line("bdot %s", s_raw_get);
+            ksend(">ok");
+        }
+        else
+        {
+            ESP_LOGW(TAG, "dot: install '%s': no watch build (store %d apps)", s_raw_name, s_nstore);
+            ksend(">err code=5 msg=%s", (0 == s_nstore) ? "nostore" : "nowatch");
+        }
+    }
+    else if ( 4096U == s_raw_chunk )
+    {
+        s_raw_chunk = 0;
+        ksend(">|ack");
+        if ( 0U == (s_raw_got % (256U * 4096U)) ) { ESP_LOGI(TAG, "dot: install %lu KB in", (unsigned long)(s_raw_got / 1024U)); }
+    }
+    s_kser = s;
+    return (int)take;
+}
+
+static void kcmd(const char *line)
+{
+    char verb[24];
+    int i = 0;
+    while ( line[i] && (' ' != line[i]) && (i < (int)sizeof(verb) - 1) ) { verb[i] = line[i]; ++i; }
+    verb[i] = 0;
+    ESP_LOGI(TAG, "dot << %s", line);
+    ++s_kcmds;
+    (void)snprintf(s_klast, sizeof(s_klast), "%s", verb);
+    int const pct = (s_bpct < 0) ? 50 : s_bpct;
+    if ( 0 == strcmp(verb, "ping") ) { ksend(">|pong"); ksend(">ok"); }
+    else if ( 0 == strcmp(verb, "info") )
+    {
+        ksend(">|serial=%s product=\"KODE-DOT\" board=\"DVT\"", s_serial);
+        ksend(">|mac_p4=%02x:%02x:%02x:%02x:%02x:%02x mac_c5=%02x:%02x:%02x:%02x:%02x:%02x", s_mac[0], s_mac[1], s_mac[2],
+              s_mac[3], s_mac[4], (uint8_t)(s_mac[5] - 2U), s_mac[0], s_mac[1], s_mac[2], s_mac[3], s_mac[4], s_mac[5]);
+        ksend(">|slot=factory addr=0x020000 size_kb=4096 state=running project=\"kodeos\" version=\"%s\" idf=\"v6.1\"", DOT_KODEOS_VER);
+        ksend(">|slot=ota_0 addr=0x420000 size_kb=4096 state=empty project=- version=- idf=-");
+        ksend(">|slot=ota_1 addr=0x820000 size_kb=4096 state=empty project=- version=- idf=-");
+        ksend(">|coredump=none");
+        ksend(">|log=warn source=default");
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "bat_info") )
+    {
+        ksend(">|vbat_mv=%d vbus_mv=%d vbus=%s boost=off current_ma=%d soc=%d charging=%d fault=0", 3500 + pct * 7,
+              s_bvbus ? 5000 : 0, s_bvbus ? "on" : "off", s_bchg ? 300 : -120, pct, s_bchg ? 1 : 0);
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "btn_read") )
+    {
+        static const char *const B[] = { "up", "down", "left", "right", "top", "bot" };
+        for ( int b = 0; b < 6; ++b ) { ksend(">|btn=%s pressed=off", B[b]); }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "time") )
+    {
+        time_t const t = time(NULL);
+        if ( t < 1700000000 ) { ksend(">|time state=unset"); }
+        else
+        {
+            struct tm tm;
+            char b[24];
+            (void)gmtime_r(&t, &tm);
+            (void)strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%SZ", &tm);
+            ksend(">|time state=set utc=\"%s\" source=watch", b);
+        }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "temp") ) { ksend(">|temp=p4 c=32.0"); ksend(">ok"); }
+    else if ( 0 == strcmp(verb, "help") )
+    {
+        /* console_ao.c's help: one ">|cmd=<verb> args=<key:type:req|opt,...>" per verb; the app reads it */
+        static const char *const H[][2] = {
+            { "info", "-" }, { "help", "-" }, { "ping", "-" }, { "time", "-" }, { "temp", "-" },
+            { "bat_info", "-" }, { "btn_read", "-" },
+            { "btn", "id:enum(up|down|left|right|top|bot):req,state:enum(press|release|hold|double):req" },
+            { "config", "key:string:opt,value:row:opt" },
+            { "wifi_info", "-" }, { "wifi_scan", "-" },
+            { "app_list", "-" }, { "app_run", "name:string:req" },
+            { "install", "src:string:req,dst:enum(os|c5|pending|storage|app):req,run:bool:opt,size:uint:opt,crc32:uint:opt,name:string:opt" },
+        };
+        for ( unsigned k = 0; k < sizeof(H) / sizeof(H[0]); ++k ) { ksend(">|cmd=%s args=%s", H[k][0], H[k][1]); }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "btn") )
+    {
+        char id[12], stt[12];
+        if ( !karg(line, "id", id, sizeof(id)) || !karg(line, "state", stt, sizeof(stt)) ) { ksend(">err code=2 msg=id"); return; }
+        static const char *const IDS[] = { "up", "down", "left", "right", "top", "bot" };
+        bool ok = false;
+        for ( int b = 0; b < 6; ++b ) { if ( 0 == strcmp(id, IDS[b]) ) { ok = true; } }
+        if ( !ok ) { ksend(">err code=3 msg=id"); return; }
+        if ( 0 == strcmp(stt, "press") ) { push_line("bdot btn %s", id); }   /* the OS turns it into a key or a swipe */
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "config") )
+    {
+        char key[16], val[16];
+        bool const has_key = karg(line, "key", key, sizeof(key));
+        bool const has_val = karg(line, "value", val, sizeof(val));
+        if ( has_key && has_val )
+        {
+            if ( 0 == strcmp(key, "bright") )
+            {
+                int v = atoi(val);
+                if ( (v < 5) || (v > 100) ) { ksend(">err code=3 msg=value"); return; }
+                if ( v < 10 ) { v = 10; }
+                s_bright = v;
+                push_line("bdot bright %d", v);
+            }
+            else if ( 0 == strcmp(key, "vol") ) { s_snd = (atoi(val) > 0); push_line("bdot sound %d", s_snd ? 1 : 0); }
+            else if ( 0 == strcmp(key, "mute") )
+            {
+                s_snd = !((0 == strcmp(val, "on")) || (0 == strcmp(val, "1")) || (0 == strcmp(val, "true")));
+                push_line("bdot sound %d", s_snd ? 1 : 0);
+            }
+            else { ksend(">err code=3 msg=key"); return; }
+        }
+        bool const all = !has_key;
+        if ( all || (0 == strcmp(key, "bright")) ) { ksend(">|config key=\"bright\" value=%d stored=yes", s_bright); }
+        if ( all || (0 == strcmp(key, "vol")) ) { ksend(">|config key=\"vol\" value=%d stored=yes", s_snd ? 80 : 0); }
+        if ( all || (0 == strcmp(key, "mute")) ) { ksend(">|config key=\"mute\" value=%s stored=yes", s_snd ? "off" : "on"); }
+        if ( !all && strcmp(key, "bright") && strcmp(key, "vol") && strcmp(key, "mute") ) { ksend(">err code=3 msg=key"); return; }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "wifi_info") )
+    {
+        ksend(">|wifi=%s ssid=\"%s\" ip=%s rssi=%d en=1", s_wup ? "got_ip" : "idle", s_ssid, s_wup ? s_ip : "-", s_wup ? -55 : 0);
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "wifi_scan") )
+    {
+        /* the watch scans in its own Wi-Fi screen; over Bluetooth it reports the network it is on */
+        if ( s_wup && s_ssid[0] ) { ksend(">|ssid=\"%s\" rssi=-55 ch=1 auth=3 bssid=00:00:00:00:00:00", s_ssid); }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "app_list") )
+    {
+        for ( int a = 0; a < s_napps; ++a )
+        {
+            if ( s_apps[a] ) { ksend(">|name=\"%s\" version=1.0.0 size_kb=0 category=\"watch\" display=\"%s\"", s_apps[a], s_apps[a]); }
+        }
+        ksend(">ok");
+    }
+    else if ( 0 == strcmp(verb, "app_run") )
+    {
+        char nm[32];
+        if ( !karg(line, "name", nm, sizeof(nm)) ) { ksend(">err code=2 msg=name"); return; }
+        push_line("bdot open %s", nm);
+        ksend(">ok");
+    }
+    else if ( (0 == strcmp(verb, "appdata_ls")) || (0 == strcmp(verb, "variable_list")) ||
+              (0 == strcmp(verb, "function_list")) || (0 == strcmp(verb, "nvs_list")) ) { ksend(">ok"); }
+    else if ( 0 == strncmp(verb, "ident_", 6) ) { ksend(">err code=5 msg=cable"); }
+    else if ( 0 == strcmp(verb, "install") ) { kinstall(line); }
+    else if ( (0 == strcmp(verb, "file_put")) || (0 == strcmp(verb, "file_get")) ||
+              (0 == strcmp(verb, "screenshot")) || (0 == strcmp(verb, "write")) || (0 == strncmp(verb, "mirror", 6)) )
+    {
+        ksend(">err code=5 msg=%s", verb);   /* a watch cannot take a Dot's app or show a Dot's screen */
+    }
+    else { ksend(">err code=1 msg=%s", verb); }
+}
+
+/** @brief Host task: answer the lines the phone wrote. */
+static void kev(struct ble_npl_event *ev)
+{
+    (void)ev;
+    while ( s_kqt != s_kqh )
+    {
+        if ( NULL != s_kmx ) { (void)xSemaphoreTake(s_kmx, portMAX_DELAY); }
+        s_kser = false;
+        kcmd(s_kq[s_kqt % KQ]);
+        if ( NULL != s_kmx ) { (void)xSemaphoreGive(s_kmx); }
+        ++s_kqt;
+    }
+}
+
+static void krx(const uint8_t *d, int n)
+{
+    for ( int i = 0; i < n; ++i )
+    {
+        if ( s_raw_left && !s_raw_ser )
+        {
+            i += kraw(&d[i], n - i, false) - 1;
+            continue;
+        }
+        char const c = (char)d[i];
+        if ( ('\r' == c) || ('\n' == c) )
+        {
+            if ( !s_kdrop && (s_klen > 0) && ((s_kqh - s_kqt) < KQ) )
+            {
+                s_kline[s_klen] = 0;
+                (void)snprintf(s_kq[s_kqh % KQ], sizeof(s_kq[0]), "%s", s_kline);
+                ++s_kqh;
+                ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_kev);
+            }
+            s_klen = 0;
+            s_kdrop = false;
+        }
+        else if ( s_klen >= 239 ) { s_kdrop = true; }
+        else { s_kline[s_klen++] = c; }
+    }
+}
+
+static int kaccess(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    if ( (BLE_GATT_ACCESS_OP_WRITE_CHR == ctxt->op) && (0 == ble_uuid_cmp(ctxt->chr->uuid, &U_KRX.u)) )
+    {
+        uint8_t b[256];
+        uint16_t n = 0;
+        if ( 0 != ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &n) ) { return BLE_ATT_ERR_UNLIKELY; }
+        if ( s_dot ) { krx(b, n); }
+        return 0;
+    }
+    return BLE_ATT_ERR_READ_NOT_PERMITTED;
+}
+
+static const struct ble_gatt_chr_def KCHRS[] = {
+    { .uuid = &U_KRX.u, .access_cb = kaccess, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC },
+    { .uuid = &U_KTX.u, .access_cb = kaccess, .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_ktx },
+    { .uuid = &U_KMIR.u, .access_cb = kaccess, .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &h_kmir },
+    { 0 },
+};
+static const struct ble_gatt_svc_def KSVCS[] = {
+    { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &U_KSVC.u, .characteristics = KCHRS },
+    { 0 },
+};
+
+void ble_dot_set_power(int pct, bool charging, bool vbus)
+{
+    s_bpct = pct;
+    s_bchg = charging;
+    s_bvbus = vbus;
+}
+
+bool ble_dot_mode_get(void) { return s_dot; }
+
+void ble_dot_set_state(bool wifi_up, const char *ssid, const char *ip, int bright, bool sound_on)
+{
+    s_wup = wifi_up;
+    (void)snprintf(s_ssid, sizeof(s_ssid), "%s", ssid ? ssid : "");
+    (void)snprintf(s_ip, sizeof(s_ip), "%s", ip ? ip : "");
+    s_bright = bright;
+    s_snd = sound_on;
+}
+
+void ble_dot_set_apps(const char *const *names, int n)
+{
+    s_napps = (n > DOT_APPS) ? DOT_APPS : n;
+    for ( int i = 0; i < s_napps; ++i ) { s_apps[i] = names[i]; }
+}
+
+void ble_dot_set_store(const char (*ids)[24], const char (*names)[24], int n)
+{
+    if ( n > 16 ) { n = 16; }
+    for ( int i = 0; i < n; ++i )
+    {
+        (void)snprintf(s_store_id[i], sizeof(s_store_id[0]), "%s", ids[i]);
+        (void)snprintf(s_store_name[i], sizeof(s_store_name[0]), "%s", names[i]);
+    }
+    s_nstore = n;
+}
+
+int ble_dot_serial_raw(const uint8_t *d, int n)
+{
+    if ( (0U == s_raw_left) || !s_raw_ser || (NULL == s_kmx) ) { return 0; }
+    /* bytes lost on the way: after 3 s of silence give up, so the next command is read as one */
+    static int64_t last;
+    int64_t const now = esp_timer_get_time();
+    if ( s_raw_got && last && ((now - last) > 3000000LL) )
+    {
+        ESP_LOGW(TAG, "dot: install stalled at %lu of %lu bytes", (unsigned long)s_raw_got, (unsigned long)(s_raw_got + s_raw_left));
+        s_raw_left = 0;
+        last = 0;
+        return 0;
+    }
+    last = now;
+    /* the line end of the install command can be CR LF: an image starts with 0xE9, never LF */
+    if ( (0U == s_raw_got) && (('\n' == d[0]) || ('\r' == d[0])) ) { return 1; }
+    (void)xSemaphoreTake(s_kmx, portMAX_DELAY);
+    int const k = kraw(d, n, true);
+    (void)xSemaphoreGive(s_kmx);
+    return k;
+}
+
+void ble_dot_status(char *serial, int scap, unsigned *cmds, char *last, int lcap, bool *listening)
+{
+    (void)snprintf(serial, (size_t)scap, "%s", s_serial);
+    (void)snprintf(last, (size_t)lcap, "%s", s_klast);
+    *cmds = s_kcmds;
+    *listening = s_ksub && (BLE_HS_CONN_HANDLE_NONE != s_conn);
+}
+
+static bool s_running;
+
+void ble_dot_mode(bool on)
+{
+    if ( NULL == s_kmx ) { s_kmx = xSemaphoreCreateMutex(); }
+    if ( 0 == s_mac[0] + s_mac[1] + s_mac[2] ) { dot_serial(); }
+    s_dot = on;
+    if ( !s_running ) { return; }
+    (void)ble_svc_gap_device_name_set(on ? s_serial : "Kode Watch");
+    if ( ble_gap_adv_active() ) { (void)ble_gap_adv_stop(); }
+    adv();
+}
+
 static void adv(void)
 {
     if ( BLE_HS_CONN_HANDLE_NONE != s_conn ) { return; }
@@ -543,10 +1136,22 @@ static void adv(void)
     struct ble_hs_adv_fields f;
     memset(&f, 0, sizeof(f));
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    f.appearance = 0x00C1;   /* sports watch */
-    f.appearance_is_present = 1;
-    f.sol_uuids128 = &s_sol;
-    f.sol_num_uuids128 = 1;
+    if ( s_dot )
+    {
+        /* a Kode Dot's advert: flags, its console's UUID, TX power; the serial in the scan response */
+        f.uuids128 = &U_KSVC;
+        f.num_uuids128 = 1;
+        f.uuids128_is_complete = 1;
+        f.tx_pwr_lvl_is_present = 1;
+        f.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+    }
+    else
+    {
+        f.appearance = 0x00C1;   /* sports watch */
+        f.appearance_is_present = 1;
+        f.sol_uuids128 = &s_sol;
+        f.sol_num_uuids128 = 1;
+    }
     int rc = ble_gap_adv_set_fields(&f);
     if ( rc ) { ESP_LOGW(TAG, "adv fields %d", rc); }
     struct ble_hs_adv_fields r;
@@ -565,8 +1170,8 @@ static void adv(void)
     LOCK();
     bonded = s_st.bonded_any;
     UNLOCK();
-    p.itvl_min = bonded ? 1600 : 400;   /* 1 s : 250 ms */
-    p.itvl_max = bonded ? 1760 : 480;
+    p.itvl_min = (bonded && !s_dot) ? 1600 : 400;   /* 1 s : 250 ms; a Dot is quick to find */
+    p.itvl_max = (bonded && !s_dot) ? 1760 : 480;
     rc = ble_gap_adv_start(s_own, NULL, BLE_HS_FOREVER, &p, gap_event, NULL);
     if ( rc ) { ESP_LOGW(TAG, "adv start %d", rc); }
 }
@@ -597,6 +1202,8 @@ static void host_task(void *arg)
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
+
+#include "fhn.inc"   /* Google Find Hub beacon (kode-findhub) */
 
 /* ---- the OS's calls ---- */
 
@@ -633,12 +1240,11 @@ void ble_forget(void)
     count_bonds();
 }
 
-static bool s_running;
-
 void ble_stop(void)
 {
     if ( !s_running ) { return; }
     s_running = false;
+    fhn_deinit();
     if ( 0 == nimble_port_stop() ) { (void)nimble_port_deinit(); }
     ESP_LOGI(TAG, "stopped, internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
@@ -671,13 +1277,46 @@ void ble_init(void)
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    (void)ble_svc_gap_device_name_set("Kode Watch");
+    if ( 0 == s_mac[0] + s_mac[1] + s_mac[2] ) { dot_serial(); }
+    if ( (0 != ble_gatts_count_cfg(KSVCS)) || (0 != ble_gatts_add_svcs(KSVCS)) ) { ESP_LOGE(TAG, "dot console service"); }
+    ble_npl_event_init(&s_kev, kev, NULL);
+    (void)ble_svc_gap_device_name_set(s_dot ? s_serial : "Kode Watch");
     (void)ble_svc_gap_device_appearance_set(0x00C1);
     if ( 0 != peer_init(1, 48, 160, 200) ) { ESP_LOGE(TAG, "peer pools"); }
     ble_store_config_init();
     ble_npl_event_init(&s_kick, kick, NULL);
+    fhn_init();
     nimble_port_freertos_init(host_task);
     s_running = true;
 }
 
 #endif /* CONFIG_BT_ENABLED */
+
+
+/* ---- the same console over the cable (USB serial), as a Dot answers on its own USB port ---- */
+
+bool ble_dot_serial_line(const char *line)
+{
+    static const char *const VERBS[] = {
+        "ping", "info", "help", "bat_info", "btn_read", "btn", "time", "temp", "config",
+        "wifi_info", "wifi_scan", "app_list", "app_run", "appdata_ls", "variable_list",
+        "function_list", "nvs_list", "install", "file_put", "file_get", "screenshot", "write",
+    };
+    if ( !s_dot || (NULL == line) ) { return false; }
+    size_t w = strcspn(line, " ");
+    bool known = (0 == strncmp(line, "ident_", 6)) || (0 == strncmp(line, "mirror", 6));
+    for ( size_t i = 0; !known && (i < sizeof(VERBS) / sizeof(VERBS[0])); ++i )
+    {
+        known = (strlen(VERBS[i]) == w) && (0 == strncmp(line, VERBS[i], w));
+    }
+    if ( !known ) { return false; }
+    if ( NULL == s_kmx ) { s_kmx = xSemaphoreCreateMutex(); }
+    if ( NULL == s_kmx ) { return false; }
+    (void)xSemaphoreTake(s_kmx, portMAX_DELAY);
+    ESP_LOGI(TAG, "dot << (cable) %s", line);
+    s_kser = true;
+    kcmd(line);
+    s_kser = false;
+    (void)xSemaphoreGive(s_kmx);
+    return true;
+}

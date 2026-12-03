@@ -34,6 +34,7 @@
 
 #include "kk.h"
 #include "net.h"
+#include "ble.h"
 
 static const char *TAG = "board";
 
@@ -395,6 +396,8 @@ static void link_rx_task(void *arg)
         int const n = usb_serial_jtag_read_bytes(buf, sizeof(buf), portMAX_DELAY);
         for ( int i = 0; i < n; ++i )
         {
+            int const raw = ble_dot_serial_raw(&buf[i], n - i);   /* a Kode app install streaming in */
+            if ( raw > 0 ) { i += raw - 1; continue; }
             char const c = (char)buf[i];
             if ( ('\n' == c) || ('\r' == c) )
             {
@@ -402,7 +405,9 @@ static void link_rx_task(void *arg)
                 {
                     line[len] = '\0';
                     const char *m = ('@' == line[0]) ? &line[1] : line;
-                    if ( !net_cfg_line(m) )
+                    char fh[200];
+                    if ( fhn_line(m, fh, sizeof(fh)) ) { printf("%s\n", fh); }
+                    else if ( !net_cfg_line(m) && !ble_dot_serial_line(line) )
                     {
                         char item[LINK_LEN];
                         (void)snprintf(item, sizeof(item), "%s", m);
@@ -451,7 +456,7 @@ void board_init(void)
 {
     /* USB serial: console and link. */
     usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    ucfg.rx_buffer_size = 1024;
+    ucfg.rx_buffer_size = 16384;  /* a Kode app install sends 4096-byte chunks: a full ring drops whole USB packets. Over 8 KB: it lands in PSRAM (the ISR is not IRAM) */
     ucfg.tx_buffer_size = 2048;
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&ucfg));
     usb_serial_jtag_vfs_use_driver();

@@ -19,6 +19,7 @@ void net_init(net_rx_fn rx);
 bool net_send(const char *msg, size_t len);
 /** @brief A binary frame to the hub (the screen preview). */
 bool net_send_bin(const void *data, size_t len);
+bool net_send_bin_wait(const void *data, size_t len, int ms);   /* the same, for big frames */
 void net_set_bin_rx(net_rx_fn fn);   /* whole binary frames from the hub (on the socket's task) */
 
 bool net_hub_up(void);
@@ -35,6 +36,9 @@ typedef struct {
     char ssid[33];
     int rssi;
     bool open;
+    uint8_t ch;         /* the strongest AP of that name: its channel, BSSID and security */
+    uint8_t bssid[6];
+    uint8_t auth;       /* wifi_auth_mode_t */
 } net_ap_t;
 
 typedef struct {

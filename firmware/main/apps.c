@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
@@ -202,10 +203,12 @@ static void index_task(void *arg)
         if ( ESP_OK != e ) { (void)snprintf(s_err, sizeof(s_err), "store: %s", esp_err_to_name(e)); }
         else { (void)snprintf(s_err, sizeof(s_err), "store: HTTP %d, %d bytes", status, got); }
         ESP_LOGW(TAG, "%s", s_err);
-        kk_link_send("store fail %s (internal free %u)", s_err, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        kk_link_send("store fail %s (internal free %u big %u, psram free %u big %u)", s_err,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     }
     s_loading = false;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 void apps_refresh(const char *url)
@@ -214,7 +217,14 @@ void apps_refresh(const char *url)
     if ( s_loading || (s_pct >= 0) ) { return; }
     (void)snprintf(s_url, sizeof(s_url), "%s", url);
     s_loading = true;
-    if ( pdPASS != xTaskCreate(index_task, "appidx", 8192, NULL, 3, NULL) ) { s_loading = false; }
+    /* stack in PSRAM: internal RAM's biggest block is often under 8 KB with Bluetooth up, and
+     * xTaskCreate then failed without a word. This task only reads the network, no flash. */
+    if ( pdPASS != xTaskCreatePinnedToCoreWithCaps(index_task, "appidx", 8192, NULL, 3, NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) )
+    {
+        s_loading = false;
+        (void)snprintf(s_err, sizeof(s_err), "store: no memory for the task");
+        kk_link_send("store fail %s", s_err);
+    }
 }
 
 bool apps_loading(void) { return s_loading; }

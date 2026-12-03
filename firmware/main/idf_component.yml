@@ -9,3 +9,5 @@ dependencies:
     version: "^1.4.0"
   espressif/esp_lcd_touch_ft5x06:
     version: "*"
+  espressif/esp_tinyusb:
+    version: "^2.0.0"
